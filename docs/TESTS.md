@@ -1,4 +1,8 @@
-# Проверки этапа 1 · 16 декабря 2026 года
+# Проверки этапов 1 и 1.1 · 16 декабря 2026 года
+
+Текущий набор содержит 96 тестов. [Аудит этапа 1.1](AUDIT-STAGE-1.1.md) даёт фактические результаты по профилям. Ниже сохранены результаты и имена всех 57 тестов базы. Семь тестов process_isolation используют общий модуль common и выполняют работу отложенного автомата через LocalEngine::drain. Проверки прежних результатов сохранены.
+
+## Исходная серия на review/stage-1
 
 Полный запуск из корня — `bash scripts/check.sh`. В основном наборе 57 тестов прошли в debug и release, 0 упали, 0 пропущены. Далее семь процессных тестов прошли по 10 дополнительных раз в обычном цикле и по 100 в `bash scripts/stress.sh` (release). В таблицах имена интеграционных тестов из `crates/guardian/tests/`.
 
@@ -99,8 +103,72 @@
 | scale | `one_to_one_hundred_routes_recover_without_touching_neighbors` | Восемь размеров модели, общий VPS, два дерева на маршрут и независимые сроки |
 | scale | `seeded_long_sequences_require_both_safety_and_availability` | 64 последовательности по 512 событий с воспроизводимыми начальными значениями |
 
-## Границы результата
+## Границы исходного результата
 
 В исходной песочнице запуск работника завершился с `Operation not permitted (os error 1)`. После разрешения обычного локального запуска вне неё все тесты и серии повторов выполнены. Подмены обмена и пропуска тестов нет. При запрете loopback полный набор завершится ошибкой.
 
 Реальные Xray, TUN, фильтрация, DNS, внешние IP, UDP/QUIC, браузеры, Docker, systemd и перезагрузка ОС — **не запускалось**. Непрерывность локальной TCP-сессии не подтверждает защиту от сетевых утечек.
+
+## Этап 1.1 · воспроизведение
+
+Все команды выполняются из корня. Требуется возможность запускать дочерние процессы и привязывать порт к loopback. Подмена таких запусков имитацией не предусмотрена.
+
+```bash
+bash scripts/prepare-ubuntu.sh --check
+cargo metadata --format-version 1 --locked --offline
+cargo tree --workspace --all-features --locked --offline
+for script in scripts/*.sh; do bash -n "$script" || exit 1; done
+cargo fmt --all -- --check
+cargo check --workspace --all-targets --all-features --locked --offline
+cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings
+cargo build --workspace --all-features --locked --offline
+cargo build --release --workspace --all-features --locked --offline
+cargo test --workspace --all-features --locked --offline -- --list
+cargo test --workspace --all-features --locked --offline
+cargo test --workspace --all-features --locked --offline -- --test-threads=1
+cargo test --release --workspace --all-features --locked --offline
+cargo test --locked --offline --test process_isolation -- --nocapture
+cargo test --locked --offline --test lifecycle --test independence -- --nocapture --test-threads=2
+cargo test --locked --offline --lib two_controller -- --nocapture
+cargo run --locked --offline --bin ng-sim -- demo
+bash scripts/check.sh
+bash scripts/stress.sh
+cargo run --release --locked --offline --example model_bench
+cargo build --release --locked --offline --example shapes
+for shape in same wide unique routes; do
+  for n in 100 500 1000 2000 10000; do
+    target/release/examples/shapes "$shape" "$n" || exit 1
+  done
+done
+git diff --check
+git status --short --branch
+```
+
+Чтобы отдельно повторить конкуренцию, выполнить `bash scripts/concurrency.sh 20`. Один раунд включает обе расстановки. Для одного главного теста достаточно `cargo test --locked --offline --test independence three_routes -- --nocapture`. Для проверки каждой строки ниже используется `cargo test --locked --offline --test ИМЯ_ФАЙЛА ИМЯ_ТЕСТА` без расширения rs. Для тестов библиотеки применяется `--lib` вместо `--test ИМЯ_ФАЙЛА`.
+
+## 39 новых тестов · проверено
+
+| Цель | Тесты | Проверка |
+|---|---|---|
+| lib | `two_controller_processes_reconcile_a_surviving_worker` | Два запуска, старые события, самостоятельное истечение в адаптере, передача ресурсов, исходный поток 1–5 |
+| lib | `exhausted_probe_timer_work_and_generation_cannot_wrap`, `identity_source_failure_and_command_exhaustion_preserve_revocation` | Пределы и ошибка получения сеанса |
+| cli | `broken_output_is_an_io_failure_without_a_panic`, `closed_pipes_are_reported_by_demo_and_worker` | Ошибки записи, закрытый pipe, код 1 |
+| contracts | `new_grant_cannot_implicitly_retry_failed_cleanup` | Повтор разрешения поверх долга |
+| policy | `missed_exit_and_reordered_exit_cannot_resurrect_unbound_git`, `exit_before_start_records_the_generation_even_with_a_live_predecessor` | Противоречивые наблюдения, живой предшественник и новый процесс |
+| policy | `suffix_index_agrees_with_linear_reference` | 320 сравнений с линейным эталоном |
+| policy | `pid_history_has_a_fail_closed_limit_with_reuse_for_known_slots`, `unique_custom_names_fit_a_deep_chain_after_ancestor_exit_and_rule_changes` | 65 536 разных PID, 10 000 разных имён, конфликт и возврат |
+| runtime | `independent_stops_accept_the_same_snapshot_in_reverse_order`, `a_refresh_is_invalid_at_its_own_deadline_and_afterwards`, `a_server_outage_affects_all_dependents_but_keeps_local_resources` | Независимые команды, границы пробы, общий VPS |
+| lifecycle | `each_effect_requires_evidence_and_lost_replies_are_reconciled`, `unavailable_capabilities_unknown_owners_and_bad_observations_block` | 6 шагов × ошибка до эффекта, после него и потеря ответа. Отдельно неизвестный владелец, отсутствие функций и неверный отчёт |
+| lifecycle | `deadlines_dominate_delivery_order_and_duplicate_or_foreign_completion`, `stop_supersedes_start_partial_effects_and_probe_in_either_order` | 4, 5, 6 секунд в двух порядках. Пять фаз отмены и подтверждения |
+| lifecycle | `late_stop_and_release_are_fenced_at_effect_time`, `policy_edit_cancels_only_affected_repair_and_preserves_neighbor_probe` | Отложенное удаление трёх видов ресурсов, смена профиля |
+| lifecycle | `seeded_start_cancel_expiry_and_late_effect_traces` | 32 семени от 1 до 32, по 128 опытов с выбором шага и исхода. При ошибке видны seed, шаг и до 6 последних пар событий |
+| lifecycle | `early_revocation_survives_a_failed_close_and_recovery_after_takeover`, `missing_direct_capability_and_response_loss_never_publish_a_permit`, `known_guard_failure_revokes_a_temporary_permit` | Досрочный отзыв, исчезновение защиты и отсутствие подтверждения |
+| lifecycle | `pre_fault_command_cannot_convert_a_later_outage_into_direct`, `command_prepared_before_a_failed_effect_cannot_reopen_after_repair`, `recovery_supersedes_a_command_prepared_before_handover` | Три способа устаревания согласия |
+| lifecycle | `a_storm_of_revocations_cannot_postpone_the_same_cleanup`, `exhausted_deferred_clock_does_not_leave_unreachable_work` | 2 000 повторов Stop и последняя отметка времени |
+| independence | `three_routes_stay_responsive_under_a_real_stall`, `real_time_revocation_runs_without_commands_or_decisions` | Роли A и B меняются, C сохраняет TCP. Отдельный стенд с Instant без обслуживания извне |
+| independence | `held_repair_keeps_tunnel_tcp_then_stop_cancels_a_probe`, `two_stalls_and_negative_control_distinguish_revocation_from_cleanup` | TCP при ремонте и ручной Stop. Наблюдатель различает Block и незакрытый поток |
+| independence | `independent_progress_for_each_held_operation_and_overload`, `a_live_profile_swap_does_not_stall_expiration_or_consume_neighbor_evidence` | 9 точек удержания × 256 конкурирующих запросов, Busy, приоритет отзыва, сверка после смены правил |
+| independence | `panic_and_disconnected_adapter_are_observable_and_recoverable`, `stopped_service_never_serves_an_old_snapshot` | Контролируемая паника и разрыв канала, успешный повтор и остановка |
+| independence | `cooperative_cancel_reaps_noncooperative_child_by_handle`, `early_worker_exit_and_missing_executable_fail_readiness` | Дочерний процесс в ожидании accept, отмена, kill по Child, сбор статуса, две ошибки запуска |
+
+Неизменённые выборки включают 10 000 последовательностей длины 4, 64 серии по 512 событий с семенами 1–64, 1, 2, 3, 5, 10, 25, 50 и 100 маршрутов, 10 000 потомков и 2 000 повторов восстановления с 200 потерянными результатами. Новые 4 096 опытов подсчитаны отдельно. Ошибок с воспроизводимыми семенами в итоговом наборе нет. Состояние тестового адаптера, счётчик потоков и TCP наблюдаются отдельно от решения в памяти. Реальную защиту пакетов эти испытания не измеряют.

@@ -1,5 +1,6 @@
 mod demo;
 mod worker;
+use std::io::Write;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -7,15 +8,15 @@ fn main() -> ExitCode {
     let command = args.next();
     match (command.as_deref().and_then(|s| s.to_str()), args.next()) {
         (Some("demo"), None) => demo::run(),
-        (Some("__worker"), None) => match worker::run() {
+        (Some("__worker"), None) => match worker::run(std::io::stdout().lock()) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
-                eprintln!("worker: {e}");
+                let _ = writeln!(std::io::stderr(), "worker: {e}");
                 ExitCode::FAILURE
             }
         },
         _ => {
-            eprintln!("Usage: ng-sim demo");
+            let _ = writeln!(std::io::stderr(), "Usage: ng-sim demo");
             ExitCode::from(2)
         }
     }

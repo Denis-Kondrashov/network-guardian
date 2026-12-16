@@ -20,9 +20,9 @@ cargo fmt --all -- --check
 cargo check --workspace --all-targets --all-features --locked --offline
 cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings
 cargo build --workspace --all-features --locked --offline
-cargo test --workspace --all-features --locked --offline
+timeout 150s cargo test --workspace --all-features --locked --offline
 for round in {1..10}; do
   printf 'Повтор проверки независимости TCP %d/10\n' "$round"
-  cargo test --locked --offline --test process_isolation --quiet -- --nocapture
+  timeout 100s cargo test --locked --offline --test process_isolation --quiet -- --test-threads=2 --nocapture
 done
 cargo run --locked --offline --bin ng-sim -- demo

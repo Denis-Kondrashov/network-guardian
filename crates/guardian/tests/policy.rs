@@ -303,3 +303,145 @@ fn browser_children_and_same_route_suffixes_keep_their_bindings() {
         Decision::Block(Block::UncertainDestination)
     );
 }
+
+#[test]
+fn missed_exit_and_reordered_exit_cannot_resurrect_unbound_git() {
+    let mut c = ready_controller();
+    let fresh = ProcessId {
+        generation: 2,
+        launch: 90,
+        ..GIT
+    };
+    assert_eq!(
+        c.register(fresh, App::Chrome, Origin::Controlled),
+        Err(Error::Duplicate)
+    );
+    assert_eq!(c.decide(process(GIT)), Decision::Block(Block::UnknownOwner));
+    assert_eq!(
+        c.decide(process(fresh)),
+        Decision::Block(Block::UnknownOwner)
+    );
+    c.exit(GIT).unwrap();
+    c.register(fresh, App::Chrome, Origin::Controlled).unwrap();
+    assert!(c.exit(GIT).is_err());
+    assert_eq!(c.decide(process(fresh)), Decision::Via(A, Path::Tree));
+    let lost = pid(81);
+    assert!(c.exit(lost).is_err());
+    assert!(c.register(lost, App::Git, Origin::External).is_err());
+    assert_eq!(
+        c.decide(process(lost)),
+        Decision::Block(Block::UnknownOwner)
+    );
+}
+
+#[test]
+fn suffix_index_agrees_with_linear_reference() {
+    for mask in 0..32 {
+        let names = [
+            "test",
+            "example.test",
+            "sub.example.test",
+            "other.test",
+            "notexample.test",
+        ];
+        let mut p = profile();
+        p.sites = names
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.to_string(), if mask & (1 << i) == 0 { A } else { B }))
+            .collect();
+        let mut c = ready_controller();
+        issue(&mut c, guardian::runtime::Action::Replace(p.clone())).unwrap();
+        for input in names.into_iter().chain([
+            "HOST.sub.example.test.",
+            "a.notexample.test",
+            "another.test",
+            "example.tests",
+            "elsewhere",
+        ]) {
+            let normal = input.trim_end_matches('.').to_ascii_lowercase();
+            let hits: std::collections::BTreeSet<_> = p
+                .sites
+                .iter()
+                .filter(|(s, _)| normal == *s || normal.ends_with(&format!(".{s}")))
+                .map(|(_, id)| *id)
+                .collect();
+            let expected = match hits.len() {
+                0 => Decision::Direct(Direct::Unbound),
+                1 => Decision::Via(*hits.first().unwrap(), Path::Site),
+                _ => Decision::Block(Block::Conflict),
+            };
+            assert_eq!(
+                c.decide(flow(GIT, Destination::Confirmed(input))),
+                expected,
+                "{mask} {input}"
+            );
+        }
+    }
+}
+
+#[test]
+fn exit_before_start_records_the_generation_even_with_a_live_predecessor() {
+    let mut c = ready_controller();
+    let future = ProcessId {
+        generation: 3,
+        ..GIT
+    };
+    assert!(c.exit(future).is_err());
+    assert!(matches!(c.decide(process(GIT)), Decision::Block(_)));
+    c.exit(GIT).unwrap();
+    assert!(c.register(future, App::Git, Origin::External).is_err());
+    let unrelated = pid(150);
+    assert!(c.exit(unrelated).is_err());
+    assert!(c.register(unrelated, App::Git, Origin::External).is_err());
+    let new = ProcessId {
+        generation: 4,
+        ..GIT
+    };
+    c.register(new, App::Git, Origin::External).unwrap();
+    assert_eq!(c.decide(process(new)), Decision::Direct(Direct::Unbound));
+}
+
+#[test]
+fn pid_history_has_a_fail_closed_limit_with_reuse_for_known_slots() {
+    let mut c = ready_controller();
+    for n in 7..=65_536 {
+        c.register(pid(n), App::Git, Origin::External).unwrap();
+        c.exit(pid(n)).unwrap();
+    }
+    assert_eq!(
+        c.register(pid(65_537), App::Git, Origin::External),
+        Err(Error::HistoryFull)
+    );
+    assert!(c.register(pid(7), App::Git, Origin::External).is_err());
+    assert_eq!(
+        c.decide(process(pid(65_537))),
+        Decision::Block(Block::UnknownOwner)
+    );
+    let fresh = ProcessId {
+        generation: 2,
+        ..pid(7)
+    };
+    c.register(fresh, App::Git, Origin::External).unwrap();
+    assert_eq!(c.decide(process(fresh)), Decision::Direct(Direct::Unbound));
+}
+
+#[test]
+fn unique_custom_names_fit_a_deep_chain_after_ancestor_exit_and_rule_changes() {
+    let mut c = ready_controller();
+    let mut parent = IDE;
+    for i in 0..10000 {
+        let child = pid(100 + i);
+        c.register(child, App::Custom(i), Origin::Child(parent))
+            .unwrap();
+        parent = child;
+    }
+    c.exit(IDE).unwrap();
+    let mut p = profile();
+    p.apps.push((App::Custom(111), B));
+    issue(&mut c, guardian::runtime::Action::Replace(p)).unwrap();
+    assert_eq!(c.decide(process(parent)), Decision::Block(Block::Conflict));
+    assert_eq!(c.decide(process(pid(110))), Decision::Via(A, Path::Tree));
+    issue(&mut c, guardian::runtime::Action::Replace(profile())).unwrap();
+    assert_eq!(c.decide(process(parent)), Decision::Via(A, Path::Tree));
+}

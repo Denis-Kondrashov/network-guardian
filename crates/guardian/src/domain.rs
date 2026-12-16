@@ -18,9 +18,9 @@ pub struct RouteSpec {
     pub hops: Vec<ServerId>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Instance {
-    pub(crate) session: u64,
+    pub(crate) session: u128,
     pub route: RouteId,
     pub generation: u64,
 }
@@ -137,15 +137,30 @@ pub enum Error {
     InvalidGrant,
     Clock,
     SessionExhausted,
+    Exhausted,
+    UnknownOwner,
+    Unsupported,
+    Observation,
+    Timeout,
+    Busy,
+    Cancelled,
+    Executor,
+    HistoryFull,
     TopologyChange,
     Adapter(Operation),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Operation {
+    Inspect,
+    Guard,
+    Verify,
+    Release,
+    Grant,
     CreateTun,
     CreateDns,
     Start,
     Stop,
+    Revoke,
     CloseDirect,
 }

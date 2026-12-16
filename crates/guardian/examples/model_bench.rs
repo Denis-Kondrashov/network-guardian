@@ -75,4 +75,64 @@ fn main() {
             repair / 10000
         );
     }
+    dispatch_cost();
+}
+
+fn dispatch_cost() {
+    let mut c = Coordinator::deferred(profile()).unwrap();
+    register_apps(&mut c).unwrap();
+    let mut inv = Inventory::default();
+    let mut dispatch = 0;
+    let mut finish = 0;
+    for _ in 0..10000 {
+        let start = Instant::now();
+        issue(&mut c, Action::Connect(A)).unwrap();
+        assert_eq!(
+            c.state(A).unwrap().work.unwrap().operation,
+            Operation::Inspect
+        );
+        dispatch += start.elapsed().as_nanos();
+        let start = Instant::now();
+        while let Some(w) = c.state(A).unwrap().work {
+            c.complete(w, inv.apply(w, 0)).unwrap();
+        }
+        confirm(&mut c, A).unwrap();
+        finish += start.elapsed().as_nanos();
+        issue(&mut c, Action::Stop(A)).unwrap();
+        while let Some(w) = c.state(A).unwrap().work {
+            c.complete(w, inv.apply(w, 0)).unwrap();
+        }
+    }
+    println!(
+        "connect_issue_ns={} effects_and_probe_ns={}",
+        dispatch / 10000,
+        finish / 10000
+    );
+    for size in [1, 3, 10, 25, 50, 100] {
+        let mut p = profile();
+        p.routes = (0..size)
+            .map(|i| RouteSpec {
+                id: RouteId(char::from_u32(65 + i).unwrap()),
+                hops: vec![ServerId(1)],
+            })
+            .collect();
+        p.sites.clear();
+        p.apps.clear();
+        p.docker = A;
+        let mut service = Service::start(
+            Coordinator::deferred(p).unwrap(),
+            Clock::Live(Instant::now()),
+            |_| Box::new(Inventory::default()),
+        )
+        .unwrap();
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let rss = status.lines().find(|s| s.starts_with("VmRSS:")).unwrap();
+        assert_eq!(service.executors(), size as usize);
+        println!(
+            "routes={size} live={} work_slots={size} {rss}",
+            service.executors()
+        );
+        service.shutdown(std::time::Duration::from_secs(3)).unwrap();
+        assert_eq!(service.executors(), 0);
+    }
 }

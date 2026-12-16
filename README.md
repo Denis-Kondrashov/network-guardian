@@ -1,4 +1,4 @@
-# Network Guardian · этап 1
+# Network Guardian · этап 1.1
 
 **СИМУЛЯЦИЯ · Сетевая защита ОС не активирована**
 
@@ -6,7 +6,7 @@
 
 ## Запуск из корня проекта
 
-Нужны стабильный Rust с Cargo, rustfmt, Clippy и системный компоновщик. Проверка окружения доступна через `bash scripts/prepare-ubuntu.sh --check`. Установка пакетов и права администратора при обычном запуске не нужны.
+Нужны стабильный Rust с Cargo, rustfmt, Clippy, системный компоновщик, Bash и timeout. Проверка окружения доступна через `bash scripts/prepare-ubuntu.sh --check`. Установка пакетов и права администратора при обычном запуске не нужны.
 
 ```bash
 cargo build --workspace --all-features --locked --offline
@@ -20,15 +20,24 @@ cargo test --workspace --all-features --locked --offline
 bash scripts/check.sh
 ```
 
-Отдельно доступны серия из 100 повторов семи испытаний на loopback и замеры модели в памяти. Оба запуска используют сборку release.
+Расширенная проверка в release повторяет семь прежних испытаний 100 раз и сценарий удержания адаптера в двух направлениях 20 раз. Количество раундов отдельного прогона задаётся аргументом `bash scripts/concurrency.sh 20`.
 
 ```bash
 bash scripts/stress.sh
 cargo run --release --locked --offline --example model_bench
 ```
 
+Главные испытания можно воспроизвести отдельно. Первое удерживает работающий адаптер до явного сигнала. Второе сменяет процесс управления при живом TCP-соединении.
+
+```bash
+cargo test --locked --offline --test independence three_routes -- --nocapture
+cargo test --locked --offline --lib two_controller -- --nocapture
+```
+
 В демо Chrome и дерево VS Code используют A, Firefox использует B, Docker использует C. При потере пути A обе группы на A остаются без связи. Ненулевой код завершения указывает на ошибку или нарушение ожидаемого поведения.
 
+- [Как устроены операции, сроки и сверка ресурсов](docs/STAGE-1.1.md)
+- [Аудит этапа 1.1 и результаты испытаний](docs/AUDIT-STAGE-1.1.md)
 - [Аудит этапа 1, исправления и измерения](docs/AUDIT-STAGE-1.md)
 - [Устройство модели и следующие этапы](docs/STAGE1.md)
 - [Статус и ограничения](docs/STATUS.md)

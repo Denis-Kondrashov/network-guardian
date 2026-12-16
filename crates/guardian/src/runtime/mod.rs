@@ -1,16 +1,20 @@
 //! One coordinator owns the virtual clock and serializes commands and observations.
 mod route;
-use crate::adapters::{Engine, NetworkIsolation};
+mod service;
+use crate::adapters::{Inventory, Model, ModelEngine, ModelNetwork, Work};
 use crate::domain::*;
 use crate::policy::{self, Access, Processes, Profile};
 pub use route::*;
+pub use service::*;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::BTreeSet;
+use std::io::Read;
+use std::sync::Arc;
 
 /// Opaque command precondition. A new coordinator never reuses old consent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Version {
-    session: u64,
+    session: u128,
     revision: u128,
 }
 
@@ -31,50 +35,74 @@ pub enum Action {
     Replace(Profile),
 }
 
-pub struct Coordinator<E, N> {
-    rules: policy::Rules,
-    servers: Vec<Server>,
-    specs: Vec<RouteSpec>,
+pub struct Coordinator {
+    rules: Arc<policy::Rules>,
+    servers: Arc<[Server]>,
+    specs: Arc<[RouteSpec]>,
     processes: Processes,
     routes: BTreeMap<RouteId, State>,
-    engine: E,
-    network: N,
+    model: Option<Model>,
     now: u64,
     version: Version,
     last_id: u64,
+    global_id: u64,
+    policy_revision: u128,
 }
 
-impl<E: Engine, N: NetworkIsolation> Coordinator<E, N> {
-    pub fn new(profile: Profile, engine: E, network: N) -> Result<Self, Error> {
+impl Coordinator {
+    pub fn new(
+        profile: Profile,
+        engine: ModelEngine,
+        network: ModelNetwork,
+    ) -> Result<Self, Error> {
+        let mut c = Self::deferred(profile)?;
+        c.model = Some(Model::new(engine, network));
+        for state in c.routes.values_mut() {
+            state.inline = true;
+        }
+        Ok(c)
+    }
+
+    pub fn deferred(profile: Profile) -> Result<Self, Error> {
+        let source = std::fs::File::open("/dev/urandom").map_err(|_| Error::SessionExhausted)?;
+        Self::with_source(profile, source)
+    }
+
+    fn with_source(profile: Profile, mut source: impl Read) -> Result<Self, Error> {
         let rules = profile.compile()?;
-        // Process-local uniqueness only. No route or policy state is shared.
-        static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
-        let session = NEXT_SESSION
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        let mut bytes = [0; 16];
+        source
+            .read_exact(&mut bytes)
             .map_err(|_| Error::SessionExhausted)?;
+        let session = u128::from_ne_bytes(bytes);
+        if session == 0 {
+            return Err(Error::SessionExhausted);
+        }
+        let servers: BTreeMap<_, _> = profile.servers.iter().map(|s| (s.id, s.exit)).collect();
         let mut routes = BTreeMap::new();
         for spec in &profile.routes {
-            let server = profile
-                .servers
-                .iter()
-                .find(|server| Some(&server.id) == spec.hops.first())
+            let exit = spec
+                .hops
+                .first()
+                .and_then(|id| servers.get(id))
                 .ok_or(Error::UnknownServer)?;
-            routes.insert(spec.id, State::new(session, spec.id, server.exit));
+            routes.insert(spec.id, State::new(session, spec.id, *exit));
         }
         Ok(Self {
-            rules,
-            servers: profile.servers,
-            specs: profile.routes,
+            rules: Arc::new(rules),
+            servers: profile.servers.into(),
+            specs: profile.routes.into(),
             processes: Processes::default(),
             routes,
-            engine,
-            network,
+            model: None,
             now: 0,
             version: Version {
                 session,
                 revision: 0,
             },
             last_id: 0,
+            global_id: 0,
+            policy_revision: 0,
         })
     }
 
@@ -113,61 +141,155 @@ impl<E: Engine, N: NetworkIsolation> Coordinator<E, N> {
         })
     }
 
-    /// Command IDs increase across all clients of the simulated controller.
-    pub fn command(&mut self, id: u64, expected: Version, action: Action) -> Result<(), Error> {
+    fn drive(&mut self, id: RouteId) -> Result<(), Error> {
+        let Some(model) = self.model.as_mut() else {
+            return Ok(());
+        };
+        let state = self.routes.get_mut(&id).ok_or(Error::UnknownRoute)?;
+        while let Some(work) = state.work {
+            if let Err(e) = state.complete(work, model.execute(work, self.now), self.now) {
+                Self::invalidate_commands(&mut self.version, state);
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn complete_at(
+        &mut self,
+        at: u64,
+        work: Work,
+        report: Result<Inventory, Error>,
+    ) -> Result<(), Error> {
+        self.advance(at)?;
+        self.complete(work, report)
+    }
+
+    pub fn complete(&mut self, work: Work, report: Result<Inventory, Error>) -> Result<(), Error> {
+        let s = self
+            .routes
+            .get_mut(&work.instance.route)
+            .ok_or(Error::UnknownRoute)?;
+        let active = s.work == Some(work);
+        let result = s.complete(work, report, self.now);
+        if active && result.is_err() {
+            Self::invalidate_commands(&mut self.version, s);
+        }
+        result
+    }
+
+    pub fn recover(&mut self, id: RouteId) -> Result<(), Error> {
+        let state = self.routes.get_mut(&id).ok_or(Error::UnknownRoute)?;
+        if state.instance.generation != 0 || state.intent != Intent::Stopped {
+            return Err(Error::WrongState);
+        }
+        Self::invalidate_commands(&mut self.version, state);
+        state.adopt(self.now)?;
+        self.drive(id)
+    }
+
+    fn invalidate_commands(version: &mut Version, state: &mut State) {
+        version.revision = version.revision.saturating_add(1);
+        state.changed_at = version.revision;
+    }
+
+    fn accept(&mut self, id: u64, expected: Version, route: Option<RouteId>) -> Result<(), Error> {
         if expected.session != self.version.session {
             return Err(Error::StaleVersion);
         }
-        if id <= self.last_id {
+        let local = match route {
+            Some(r) => Some(self.routes.get_mut(&r).ok_or(Error::UnknownRoute)?),
+            None => None,
+        };
+        let (last, required) = match local {
+            Some(s) => (&mut s.last_command, s.changed_at.max(self.policy_revision)),
+            None => (&mut self.global_id, self.version.revision),
+        };
+        if id <= *last {
             return Err(Error::Replay);
         }
-        self.last_id = id;
-        if self.version != expected {
+        *last = id;
+        self.last_id = self.last_id.max(id);
+        if expected.revision < required {
             return Err(Error::StaleVersion);
+        }
+        Ok(())
+    }
+
+    /// Command IDs increase independently per route and in the policy scope.
+    pub fn command(&mut self, id: u64, expected: Version, action: Action) -> Result<(), Error> {
+        let route = match action {
+            Action::Connect(r) | Action::Stop(r) | Action::AllowDirect(r, ..) => Some(r),
+            _ => None,
+        };
+        self.accept(id, expected, route)?;
+        if self.version.revision == u128::MAX {
+            return match action {
+                Action::Stop(id) => self.revoke(id),
+                _ => Err(Error::Exhausted),
+            };
         }
         match action {
             Action::Dismiss(_) => Ok(()),
             Action::Replace(candidate) => {
                 let rules = candidate.compile()?;
-                if candidate.servers != self.servers || candidate.routes != self.specs {
+                if candidate.servers != *self.servers || candidate.routes != *self.specs {
                     return Err(Error::TopologyChange);
                 }
-                if self.routes.values().any(State::needs_cleanup) {
-                    return Err(Error::WrongState);
-                }
-                for (&route, state) in &mut self.routes {
-                    if !self.rules.same_rules_for(&rules, route) {
-                        state.supersede_events(self.now);
-                    }
-                }
-                self.rules = rules;
-                self.version.revision += 1;
-                Ok(())
+                let changed = self.rules.changes(&rules);
+                self.swap(Arc::new(rules), changed)
             }
             Action::Connect(route) => {
                 let state = self.routes.get_mut(&route).ok_or(Error::UnknownRoute)?;
+                if state.work.is_some() {
+                    return Err(Error::Busy);
+                }
                 if state.intent == Intent::Connected {
                     return Err(Error::WrongState);
                 }
                 self.version.revision += 1;
-                state.connect(&mut self.engine, &mut self.network, self.now)
+                state.changed_at = self.version.revision;
+                state.connect(self.now)?;
+                self.drive(route)
             }
-            Action::Stop(route) => {
-                let state = self.routes.get_mut(&route).ok_or(Error::UnknownRoute)?;
-                self.version.revision += 1;
-                state.stop(&mut self.engine, &mut self.network)
-            }
+            Action::Stop(route) => self.revoke(route),
             Action::AllowDirect(route, group, until) => {
                 let state = self.routes.get_mut(&route).ok_or(Error::UnknownRoute)?;
                 if until <= self.now || !self.processes.supports(&self.rules, group, route) {
                     return Err(Error::InvalidGrant);
                 }
+                if state.work.is_some() {
+                    return Err(Error::Busy);
+                }
+                if state.debt || (state.intent == Intent::Stopped && state.needs_cleanup()) {
+                    return Err(Error::WrongState);
+                }
                 self.version.revision += 1;
-                state.stop(&mut self.engine, &mut self.network)?;
-                state.grant(group, until);
-                Ok(())
+                state.changed_at = self.version.revision;
+                state.stop(Some((group, until)), self.now)?;
+                self.drive(route)
             }
         }
+    }
+
+    fn swap(&mut self, rules: Arc<policy::Rules>, changed: BTreeSet<RouteId>) -> Result<(), Error> {
+        if self.routes.values().any(State::needs_cleanup) {
+            return Err(Error::WrongState);
+        }
+        let next = self
+            .version
+            .revision
+            .checked_add(1)
+            .ok_or(Error::Exhausted)?;
+        for route in changed {
+            if let Some(state) = self.routes.get_mut(&route) {
+                state.supersede_events(self.now);
+            }
+        }
+        self.rules = rules;
+        self.version.revision = next;
+        self.policy_revision = next;
+        Ok(())
     }
 
     pub fn begin_probe(&mut self, id: RouteId) -> Result<Token, Error> {
@@ -178,10 +300,15 @@ impl<E: Engine, N: NetworkIsolation> Coordinator<E, N> {
     }
 
     pub fn finish_probe(&mut self, token: Token, proof: Probe) -> Result<(), Error> {
-        self.routes
+        let state = self
+            .routes
             .get_mut(&token.instance.route)
-            .ok_or(Error::UnknownRoute)?
-            .finish(token, proof, self.now)
+            .ok_or(Error::UnknownRoute)?;
+        state.finish(token, proof, self.now)?;
+        if state.last_fault.is_some() {
+            Self::invalidate_commands(&mut self.version, state);
+        }
+        Ok(())
     }
 
     pub fn fault(&mut self, instance: Instance, reason: Fault) -> Result<(), Error> {
@@ -192,27 +319,51 @@ impl<E: Engine, N: NetworkIsolation> Coordinator<E, N> {
         if state.instance != instance {
             return Err(Error::StaleEvent);
         }
+        if reason == Fault::Protection && state.grant_pending_or_active() {
+            return self.revoke(instance.route);
+        }
         if state.intent != Intent::Connected {
             return Err(Error::WrongState);
         }
         state.fail(reason, self.now);
+        Self::invalidate_commands(&mut self.version, state);
+        Ok(())
+    }
+
+    pub fn server_down(&mut self, id: ServerId) -> Result<(), Error> {
+        if !self.servers.iter().any(|s| s.id == id) {
+            return Err(Error::UnknownServer);
+        }
+        for spec in self.specs.iter().filter(|s| s.hops == [id]) {
+            let state = self.routes.get_mut(&spec.id).ok_or(Error::UnknownRoute)?;
+            if state.intent == Intent::Connected {
+                state.fail(Fault::Path, self.now);
+                Self::invalidate_commands(&mut self.version, state);
+            }
+        }
         Ok(())
     }
 
     /// Adapter notification for a resource still owned by its creation instance.
     /// Unlike a route snapshot this identity survives unrelated route repairs.
     pub fn resource_lost(&mut self, owner: Instance, reason: Fault) -> Result<(), Error> {
-        self.routes
+        let state = self
+            .routes
             .get_mut(&owner.route)
-            .ok_or(Error::UnknownRoute)?
-            .resource_lost(owner, reason, self.now)
+            .ok_or(Error::UnknownRoute)?;
+        state.resource_lost(owner, reason, self.now)?;
+        if state.intent == Intent::Connected {
+            Self::invalidate_commands(&mut self.version, state);
+        }
+        Ok(())
     }
 
     pub fn retry(&mut self, timer: Timer) -> Result<(), Error> {
         self.routes
             .get_mut(&timer.instance.route)
             .ok_or(Error::UnknownRoute)?
-            .repair(timer, &mut self.engine, &mut self.network, self.now)
+            .repair(timer, self.now)?;
+        self.drive(timer.instance.route)
     }
 
     pub fn advance(&mut self, to: u64) -> Result<(), Error> {
@@ -221,28 +372,61 @@ impl<E: Engine, N: NetworkIsolation> Coordinator<E, N> {
         }
         self.now = to;
         let mut result = Ok(());
-        for state in self.routes.values_mut() {
-            state.expire(to);
-            if matches!(state.intent, Intent::Temporary { until, .. } if to >= until) {
-                self.version.revision += 1;
-                // A cleanup error on A must never postpone revocation on B.
-                result = result.and(state.stop(&mut self.engine, &mut self.network));
+        for s in self.routes.values_mut() {
+            let before = (s.work, s.recovery, s.valid_until);
+            s.expire(to);
+            if before != (s.work, s.recovery, s.valid_until) {
+                Self::invalidate_commands(&mut self.version, s);
+            }
+            if matches!(s.intent,Intent::Temporary{until,..} if to>=until)
+                || s.requested_expired(to)
+            {
+                Self::invalidate_commands(&mut self.version, s);
+                result = result.and(s.stop(None, to));
+            }
+        }
+        result.and(self.drain())
+    }
+
+    fn drain(&mut self) -> Result<(), Error> {
+        let mut result = Ok(());
+        if let Some(model) = self.model.as_mut() {
+            for s in self.routes.values_mut() {
+                while let Some(w) = s.work {
+                    result = result.and(s.complete(w, model.execute(w, self.now), self.now));
+                }
             }
         }
         result
     }
 
-    /// Simulate loss of controller observations, keeping the inventory of local workers.
+    /// Stop remains available when the caller cannot allocate another command ID.
+    pub fn revoke(&mut self, id: RouteId) -> Result<(), Error> {
+        let state = self.routes.get_mut(&id).ok_or(Error::UnknownRoute)?;
+        if state.stopping() {
+            return Ok(());
+        }
+        Self::invalidate_commands(&mut self.version, state);
+        state.stop(None, self.now)?;
+        self.drive(id)
+    }
+
     pub fn restart(&mut self) -> Result<(), Error> {
-        self.version.revision += 1;
+        self.version.revision = self.version.revision.saturating_add(1);
+        self.policy_revision = self.version.revision;
         let mut result = Ok(());
         for state in self.routes.values_mut() {
-            if state.needs_cleanup() {
-                result = result.and(state.stop(&mut self.engine, &mut self.network));
-            } else {
-                state.recheck(self.now);
-            }
+            result = result.and(
+                if state.needs_cleanup() && state.intent != Intent::Connected {
+                    state.stop(None, self.now)
+                } else {
+                    state.recheck(self.now)
+                },
+            );
         }
-        result
+        result.and(self.drain())
     }
 }
+
+#[cfg(test)]
+mod restart_tests;

@@ -1,84 +1,257 @@
-//! Commands are scoped to one route. A failed start must not leave a live worker.
+//! Synthetic effects only. One inventory belongs to one route executor.
+//! Ownership is checked where the effect runs, not just when its reply arrives.
 use crate::domain::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-pub trait Engine {
-    fn start(&mut self, instance: Instance) -> Result<(), Error>;
-    /// Idempotent even if the worker has already exited.
-    fn stop(&mut self, route: RouteId) -> Result<(), Error>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Kind {
+    Engine,
+    Tun,
+    Dns,
 }
 
-pub trait NetworkIsolation {
-    fn create_tun(&mut self, instance: Instance) -> Result<(), Error>;
-    fn create_dns(&mut self, instance: Instance) -> Result<(), Error>;
-    fn close_direct(&mut self, route: RouteId) -> Result<(), Error>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Resource {
+    pub instance: Instance,
+    pub kind: Kind,
 }
 
-#[derive(Default)]
-struct FailOnce(Option<(RouteId, Operation)>);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lease {
+    pub instance: Instance,
+    pub group: Group,
+    pub until: u64,
+}
 
-impl FailOnce {
-    fn check(&mut self, id: RouteId, op: Operation) -> Result<(), Error> {
-        if self.0 == Some((id, op)) {
-            self.0 = None;
-            return Err(Error::Adapter(op));
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Work {
+    pub instance: Instance,
+    pub operation: Operation,
+    pub target: Option<Resource>,
+    pub lease: Option<Lease>,
+    pub sequence: u64,
+    pub revision: u128,
+    pub deadline: u128,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Inventory {
+    pub(crate) owner: Option<(u128, RouteId)>,
+    pub(crate) serial: u64,
+    pub guarded: bool,
+    pub owned: BTreeSet<Resource>,
+    pub foreign: BTreeSet<Resource>,
+    pub unknown: bool,
+    pub lease: Option<Lease>,
+    pub flows: usize,
+    pub missing: Option<Operation>,
+}
+
+impl Inventory {
+    pub fn supports(&self, op: Operation) -> bool {
+        self.missing != Some(op)
+    }
+
+    /// Lease enforcement also works in the surviving adapter without a controller.
+    pub fn expire(&mut self, now: u64) {
+        if self.lease.is_some_and(|l| now >= l.until) {
+            self.lease = None;
+            self.flows = 0;
         }
+    }
+
+    pub fn open(&mut self, permit: Lease, now: u64) -> Result<(), Error> {
+        self.expire(now);
+        if self.lease != Some(permit) || !self.guarded || self.unknown {
+            return Err(Error::InvalidGrant);
+        }
+        self.flows = self.flows.checked_add(1).ok_or(Error::Exhausted)?;
         Ok(())
+    }
+
+    /// The supervisor has verified the exact surviving instances out of band.
+    /// The physical worker stays alive. Its control identity changes atomically.
+    pub fn takeover(
+        &mut self,
+        previous: Instance,
+        next: Instance,
+        survivors: &[Resource],
+    ) -> Result<(), Error> {
+        if self.unknown
+            || previous.route != next.route
+            || previous.session == next.session
+            || self.owner != Some((previous.session, previous.route))
+            || next.generation != 1
+        {
+            return Err(Error::UnknownOwner);
+        }
+        let mut rebound = BTreeSet::new();
+        for r in survivors {
+            if !self.owned.contains(r)
+                || r.instance.session != previous.session
+                || r.instance.route != previous.route
+                || !rebound.insert(Resource {
+                    instance: next,
+                    kind: r.kind,
+                })
+            {
+                return Err(Error::Observation);
+            }
+        }
+        // Other owned resources remain addressable for explicit compensation.
+        self.owned.retain(|r| !survivors.contains(r));
+        self.owned.extend(rebound);
+        self.lease = None;
+        self.owner = Some((next.session, next.route));
+        self.serial = 0;
+        Ok(())
+    }
+
+    pub fn apply(&mut self, work: Work, now: u64) -> Result<Self, Error> {
+        let Work {
+            instance,
+            operation,
+            target,
+            lease,
+            ..
+        } = work;
+        let owner = (instance.session, instance.route);
+        if self.owner.is_none() && operation == Operation::Inspect {
+            self.owner = Some(owner);
+        }
+        if self.owner != Some(owner) || work.sequence <= self.serial {
+            return Err(Error::StaleEvent);
+        }
+        self.serial = work.sequence;
+        if u128::from(now) >= work.deadline {
+            return Err(Error::Timeout);
+        }
+        if !self.supports(operation) {
+            return Err(Error::Unsupported);
+        }
+        if self.unknown {
+            return Err(Error::UnknownOwner);
+        }
+        match operation {
+            Operation::Inspect => (),
+            Operation::Guard => self.guarded = true,
+            Operation::Stop | Operation::Release => {
+                let r = target.ok_or(Error::Observation)?;
+                if (r.kind == Kind::Engine) != (operation == Operation::Stop)
+                    || self.foreign.contains(&r)
+                    || r.instance.route != instance.route
+                {
+                    return Err(Error::UnknownOwner);
+                }
+                self.owned.remove(&r);
+            }
+            Operation::Revoke => {
+                if self.lease != lease {
+                    return Err(Error::StaleEvent);
+                }
+                self.lease = None;
+            }
+            Operation::CloseDirect => {
+                if self.lease.is_some() && lease != self.lease {
+                    return Err(Error::StaleEvent);
+                }
+                self.lease = None;
+                self.flows = 0;
+            }
+            Operation::Grant => {
+                let permit = lease.ok_or(Error::InvalidGrant)?;
+                if !self.guarded
+                    || self.flows != 0
+                    || self.lease.is_some()
+                    || permit.instance != instance
+                    || now >= permit.until
+                    || self.owned.iter().any(|r| r.kind == Kind::Engine)
+                {
+                    return Err(Error::InvalidGrant);
+                }
+                self.lease = Some(permit);
+            }
+            Operation::Verify => {
+                if !self.guarded
+                    || self.flows != 0
+                    || self.lease.is_some()
+                    || ![Kind::Engine, Kind::Tun, Kind::Dns]
+                        .iter()
+                        .all(|k| self.owned.iter().any(|r| r.kind == *k))
+                {
+                    return Err(Error::Observation);
+                }
+            }
+            Operation::Start | Operation::CreateTun | Operation::CreateDns => {
+                let r = target.ok_or(Error::Observation)?;
+                if !self.guarded
+                    || r.instance != instance
+                    || self.owned.iter().any(|x| x.kind == r.kind)
+                    || self.foreign.contains(&r)
+                    || operation != r.kind.create()
+                {
+                    return Err(Error::Observation);
+                }
+                self.owned.insert(r);
+            }
+        }
+        Ok(self.clone())
+    }
+
+    pub(crate) fn matches(&self, work: Work) -> bool {
+        self.owner == Some((work.instance.session, work.instance.route))
+            && self.serial == work.sequence
+    }
+}
+
+impl Kind {
+    pub(crate) fn create(self) -> Operation {
+        match self {
+            Self::Engine => Operation::Start,
+            Self::Tun => Operation::CreateTun,
+            Self::Dns => Operation::CreateDns,
+        }
     }
 }
 
 #[derive(Default)]
-pub struct ModelEngine {
-    running: BTreeSet<RouteId>,
-    fault: FailOnce,
-}
+pub struct ModelEngine(Option<(RouteId, Operation)>);
+#[derive(Default)]
+pub struct ModelNetwork(Option<(RouteId, Operation)>);
 
 impl ModelEngine {
     pub fn failing(route: RouteId, op: Option<Operation>) -> Self {
-        Self {
-            fault: FailOnce(op.map(|op| (route, op))),
-            ..Self::default()
-        }
+        Self(op.map(|o| (route, o)))
     }
 }
-
-impl Engine for ModelEngine {
-    fn start(&mut self, instance: Instance) -> Result<(), Error> {
-        self.fault.check(instance.route, Operation::Start)?;
-        if !self.running.insert(instance.route) {
-            return Err(Error::Duplicate);
-        }
-        Ok(())
-    }
-
-    fn stop(&mut self, route: RouteId) -> Result<(), Error> {
-        self.fault.check(route, Operation::Stop)?;
-        self.running.remove(&route);
-        Ok(())
-    }
-}
-
-#[derive(Default)]
-pub struct ModelNetwork {
-    fault: FailOnce,
-}
-
 impl ModelNetwork {
     pub fn failing(route: RouteId, op: Option<Operation>) -> Self {
-        Self {
-            fault: FailOnce(op.map(|op| (route, op))),
-        }
+        Self(op.map(|o| (route, o)))
     }
 }
 
-impl NetworkIsolation for ModelNetwork {
-    fn create_tun(&mut self, instance: Instance) -> Result<(), Error> {
-        self.fault.check(instance.route, Operation::CreateTun)
+/// Only this in-memory adapter may run inline. All I/O uses deferred work.
+pub(crate) struct Model {
+    inventory: BTreeMap<RouteId, Inventory>,
+    failures: [Option<(RouteId, Operation)>; 2],
+}
+impl Model {
+    pub fn new(engine: ModelEngine, network: ModelNetwork) -> Self {
+        Self {
+            inventory: BTreeMap::new(),
+            failures: [engine.0, network.0],
+        }
     }
-    fn create_dns(&mut self, instance: Instance) -> Result<(), Error> {
-        self.fault.check(instance.route, Operation::CreateDns)
-    }
-    fn close_direct(&mut self, route: RouteId) -> Result<(), Error> {
-        self.fault.check(route, Operation::CloseDirect)
+    pub fn execute(&mut self, work: Work, now: u64) -> Result<Inventory, Error> {
+        let route = work.instance.route;
+        let index = usize::from(!matches!(
+            work.operation,
+            Operation::Start | Operation::Stop
+        ));
+        if self.failures[index] == Some((route, work.operation)) {
+            self.failures[index] = None;
+            return Err(Error::Adapter(work.operation));
+        }
+        self.inventory.entry(route).or_default().apply(work, now)
     }
 }

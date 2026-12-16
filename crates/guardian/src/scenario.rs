@@ -2,7 +2,7 @@
 use crate::{adapters::*, domain::*, policy::Profile, runtime::*};
 use std::net::Ipv4Addr;
 
-pub type Controller = Coordinator<ModelEngine, ModelNetwork>;
+pub type Controller = Coordinator;
 pub const A: RouteId = RouteId('A');
 pub const B: RouteId = RouteId('B');
 pub const C: RouteId = RouteId('C');
@@ -49,9 +49,7 @@ pub fn setup() -> Result<Controller, Error> {
     Ok(c)
 }
 
-pub fn register_apps<E: Engine, N: NetworkIsolation>(
-    c: &mut Coordinator<E, N>,
-) -> Result<(), Error> {
+pub fn register_apps(c: &mut Coordinator) -> Result<(), Error> {
     for (id, app, origin) in [
         (CHROME, App::Chrome, Origin::Controlled),
         (FIREFOX, App::Firefox, Origin::Controlled),
@@ -82,10 +80,7 @@ pub fn flow(id: ProcessId, destination: Destination<'_>) -> Flow<'_> {
     }
 }
 
-pub fn issue<E: Engine, N: NetworkIsolation>(
-    c: &mut Coordinator<E, N>,
-    action: Action,
-) -> Result<(), Error> {
+pub fn issue(c: &mut Coordinator, action: Action) -> Result<(), Error> {
     c.command(
         c.last_command().checked_add(1).ok_or(Error::Replay)?,
         c.version(),
@@ -108,26 +103,17 @@ pub fn healthy(id: RouteId) -> Probe {
     }
 }
 
-pub fn confirm<E: Engine, N: NetworkIsolation>(
-    c: &mut Coordinator<E, N>,
-    id: RouteId,
-) -> Result<(), Error> {
+pub fn confirm(c: &mut Coordinator, id: RouteId) -> Result<(), Error> {
     let token = c.begin_probe(id)?;
     c.finish_probe(token, healthy(id))
 }
 
-pub fn start_ready<E: Engine, N: NetworkIsolation>(
-    c: &mut Coordinator<E, N>,
-    id: RouteId,
-) -> Result<(), Error> {
+pub fn start_ready(c: &mut Coordinator, id: RouteId) -> Result<(), Error> {
     issue(c, Action::Connect(id))?;
     confirm(c, id)
 }
 
-pub fn retry_due<E: Engine, N: NetworkIsolation>(
-    c: &mut Coordinator<E, N>,
-    id: RouteId,
-) -> Result<(), Error> {
+pub fn retry_due(c: &mut Coordinator, id: RouteId) -> Result<(), Error> {
     let timer = c.timer(id)?;
     c.advance(timer.due.max(c.now()))?;
     c.retry(timer)

@@ -1,6 +1,7 @@
 //! Only a positively identified, unbound process can fall through to Direct.
 use crate::domain::*;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Profile {
@@ -18,19 +19,51 @@ pub(crate) struct Rules {
 }
 
 impl Rules {
-    pub(crate) fn same_rules_for(&self, other: &Self, id: RouteId) -> bool {
-        (self.docker == id) == (other.docker == id)
-            && self
-                .apps
-                .iter()
-                .filter(|(_, r)| **r == id)
-                .eq(other.apps.iter().filter(|(_, r)| **r == id))
-            && self
-                .sites
-                .iter()
-                .filter(|(_, r)| **r == id)
-                .eq(other.sites.iter().filter(|(_, r)| **r == id))
+    pub(crate) fn changes(&self, other: &Self) -> BTreeSet<RouteId> {
+        let mut changed = BTreeSet::new();
+        if self.docker != other.docker {
+            changed.extend([self.docker, other.docker]);
+        }
+        differences(&self.apps, &other.apps, &mut changed);
+        differences(&self.sites, &other.sites, &mut changed);
+        changed
     }
+}
+
+// Merge sorted keys once. A moved binding invalidates both routes.
+fn differences<K: Ord>(
+    old: &BTreeMap<K, RouteId>,
+    new: &BTreeMap<K, RouteId>,
+    changed: &mut BTreeSet<RouteId>,
+) {
+    use std::cmp::Ordering;
+    let mut right = new.iter().peekable();
+    for (key, &id) in old {
+        loop {
+            let Some(&(next, &to)) = right.peek() else {
+                changed.insert(id);
+                break;
+            };
+            match next.cmp(key) {
+                Ordering::Less => {
+                    changed.insert(to);
+                    right.next();
+                }
+                Ordering::Equal => {
+                    if id != to {
+                        changed.extend([id, to]);
+                    }
+                    right.next();
+                    break;
+                }
+                Ordering::Greater => {
+                    changed.insert(id);
+                    break;
+                }
+            }
+        }
+    }
+    changed.extend(right.map(|(_, id)| *id));
 }
 
 impl Profile {
@@ -121,6 +154,40 @@ fn domain(name: &str) -> Option<String> {
     valid.then(|| name.to_ascii_lowercase())
 }
 
+/// A persistent binary trie for Custom IDs. A branch at depth d fixes d
+/// low bits. Equal keys are shared and destruction is at most 33 nodes deep.
+#[derive(Clone)]
+struct Names {
+    key: u32,
+    child: [Option<Arc<Names>>; 2],
+}
+impl Names {
+    fn insert(slot: &mut Option<Arc<Self>>, key: u32, bits: u32) {
+        match slot {
+            None => {
+                *slot = Some(Arc::new(Self {
+                    key,
+                    child: [None, None],
+                }))
+            }
+            Some(node) if node.key == key => (),
+            Some(node) => Self::insert(
+                &mut Arc::make_mut(node).child[(bits & 1) as usize],
+                key,
+                bits >> 1,
+            ),
+        }
+    }
+    fn contains(&self, key: u32, bits: u32) -> bool {
+        self.key == key
+            || self.child[(bits & 1) as usize]
+                .as_ref()
+                .is_some_and(|n| n.contains(key, bits >> 1))
+    }
+}
+
+pub const HISTORY_LIMIT: usize = 65_536;
+
 #[derive(Clone)]
 struct Lineage {
     root: ProcessId,
@@ -128,58 +195,97 @@ struct Lineage {
     app: App,
     // Only distinct ancestor applications matter for mandatory bindings.
     apps: Vec<App>,
+    custom: Option<Arc<Names>>,
 }
 
 #[derive(Default)]
 pub struct Processes {
     live: BTreeMap<ProcessId, Lineage>,
-    latest: BTreeMap<u32, ProcessId>,
+    history: BTreeMap<u32, History>,
+}
+
+#[derive(Default)]
+struct History {
+    live: Option<ProcessId>,
+    closed: u64,
+    observed: Option<ProcessId>,
 }
 
 impl Processes {
+    fn slot(&mut self, pid: u32) -> Result<&mut History, Error> {
+        if self.history.len() >= HISTORY_LIMIT && !self.history.contains_key(&pid) {
+            return Err(Error::HistoryFull);
+        }
+        Ok(self.history.entry(pid).or_default())
+    }
+
+    fn known(&self, id: ProcessId) -> Option<&Lineage> {
+        let h = self.history.get(&id.pid)?;
+        (h.observed == Some(id) && h.closed < id.generation).then(|| self.live.get(&id))?
+    }
+
     pub fn register(&mut self, id: ProcessId, app: App, origin: Origin) -> Result<(), Error> {
         if id.pid == 0 || id.launch == 0 || id.generation == 0 {
             return Err(Error::InvalidProcess);
         }
-        // A PID generation must increase even if the launch identifier changes.
-        if self
-            .latest
-            .get(&id.pid)
-            .is_some_and(|old| self.live.contains_key(old) || id.generation <= old.generation)
+        let h = self.slot(id.pid)?;
+        if id.generation <= h.closed
+            || h.observed.is_some_and(|old| {
+                id.generation < old.generation || (id.generation == old.generation && id != old)
+            })
         {
             return Err(Error::Duplicate);
         }
+        // New evidence disqualifies the old PID even if its exit has not arrived.
+        h.observed = Some(id);
+        if h.live.is_some() {
+            return Err(Error::Duplicate);
+        }
         let mut lineage = match origin {
-            Origin::Child(parent) => self.live.get(&parent).ok_or(Error::InvalidProcess)?.clone(),
+            Origin::Child(parent) => self.known(parent).ok_or(Error::InvalidProcess)?.clone(),
             _ => Lineage {
                 root: id,
                 controlled: origin == Origin::Controlled,
                 app,
                 apps: vec![],
+                custom: None,
             },
         };
         lineage.app = app;
-        if !lineage.apps.contains(&app) {
+        if let App::Custom(key) = app {
+            Names::insert(&mut lineage.custom, key, key);
+        } else if !lineage.apps.contains(&app) {
             lineage.apps.push(app);
         }
-        self.latest.insert(id.pid, id);
+        self.history.entry(id.pid).or_default().live = Some(id);
         self.live.insert(id, lineage);
         Ok(())
     }
 
     pub fn exit(&mut self, id: ProcessId) -> Result<(), Error> {
-        self.live
-            .remove(&id)
-            .map(|_| ())
-            .ok_or(Error::InvalidProcess)
+        if id.pid == 0 || id.launch == 0 || id.generation == 0 {
+            return Err(Error::InvalidProcess);
+        }
+        let h = self.slot(id.pid)?;
+        if h.observed
+            .is_some_and(|old| old.generation == id.generation && old.launch != id.launch)
+        {
+            return Err(Error::InvalidProcess);
+        }
+        h.closed = h.closed.max(id.generation);
+        if h.live != Some(id) {
+            return Err(Error::InvalidProcess);
+        }
+        h.live = None;
+        self.live.remove(&id);
+        Ok(())
     }
 
     pub(crate) fn supports(&self, profile: &Rules, group: Group, route: RouteId) -> bool {
         match group {
             Group::Docker => profile.docker == route,
             Group::Tree(root) => self
-                .live
-                .get(&root)
+                .known(root)
                 .is_some_and(|tree| tree.root == root && binding(profile, tree) == Ok(Some(route))),
         }
     }
@@ -187,15 +293,28 @@ impl Processes {
 
 fn binding(profile: &Rules, tree: &Lineage) -> Result<Option<RouteId>, Block> {
     let mut selected = None;
+    let mut add = |route: &RouteId| -> Result<(), Block> {
+        if !tree.controlled {
+            return Err(Block::Uncontrolled);
+        }
+        if selected.is_some_and(|id| id != *route) {
+            return Err(Block::Conflict);
+        }
+        selected = Some(*route);
+        Ok(())
+    };
     for app in &tree.apps {
         if let Some(route) = profile.apps.get(app) {
-            if !tree.controlled {
-                return Err(Block::Uncontrolled);
+            add(route)?;
+        }
+    }
+    if let Some(names) = &tree.custom {
+        for (&app, id) in profile.apps.range(App::Custom(0)..=App::Custom(u32::MAX)) {
+            if let App::Custom(key) = app {
+                if names.contains(key, key) {
+                    add(id)?;
+                }
             }
-            if selected.is_some_and(|id| id != *route) {
-                return Err(Block::Conflict);
-            }
-            selected = Some(*route);
         }
     }
     Ok(selected)
@@ -244,7 +363,7 @@ fn resolve(
         Owner::Docker => return Ok(Some((profile.docker, Path::Docker, Some(Group::Docker)))),
         Owner::Process(id) | Owner::Reuse(id, _) => id,
     };
-    let tree = processes.live.get(&id).ok_or(Block::UnknownOwner)?;
+    let tree = processes.known(id).ok_or(Block::UnknownOwner)?;
     if let Owner::Reuse(_, app) = flow.owner {
         if tree.app != app {
             return Err(Block::UnknownOwner);

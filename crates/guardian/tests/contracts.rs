@@ -160,3 +160,25 @@ fn failed_engine_stop_during_repair_keeps_all_other_losses() {
     assert_eq!(*c.state(B).unwrap(), other);
     assert_eq!(c.decide(process(CHROME)), Decision::Via(A, Path::Tree));
 }
+
+#[test]
+fn new_grant_cannot_implicitly_retry_failed_cleanup() {
+    let mut c = Controller::new(
+        profile(),
+        ModelEngine::default(),
+        ModelNetwork::failing(A, Some(Operation::CloseDirect)),
+    )
+    .unwrap();
+    register_apps(&mut c).unwrap();
+    issue(&mut c, Action::AllowDirect(A, Group::Tree(CHROME), 1)).unwrap();
+    assert_eq!(c.advance(1), Err(Error::Adapter(Operation::CloseDirect)));
+    let grant = Action::AllowDirect(A, Group::Tree(CHROME), 10);
+    assert_eq!(issue(&mut c, grant.clone()), Err(Error::WrongState));
+    assert!(matches!(c.decide(process(CHROME)), Decision::Block(_)));
+    issue(&mut c, Action::Stop(A)).unwrap();
+    issue(&mut c, grant).unwrap();
+    assert_eq!(
+        c.decide(process(CHROME)),
+        Decision::Direct(Direct::Temporary)
+    );
+}

@@ -1,18 +1,31 @@
 use guardian::{domain::*, runtime::*, scenario::*};
+use std::fmt::Write as _;
+use std::io::Write as _;
 use std::process::ExitCode;
 
 const BANNER: &str = "СИМУЛЯЦИЯ · Сетевая защита ОС не активирована";
 
 pub fn run() -> ExitCode {
-    println!("{BANNER}");
     let mut report = Report::default();
+    let _ = writeln!(report.output, "{BANNER}");
     if let Err(error) = report.scenario() {
-        eprintln!("Ошибка контроллера — {error:?}");
+        let _ = writeln!(std::io::stderr(), "Ошибка контроллера — {error:?}");
         report.violations += 1;
     }
-    println!("Нарушений — {}", report.violations);
-    println!("Проверена локальная модель. Xray, TUN, DNS и внешний трафик ОС не испытывались.");
-    println!("{BANNER}");
+    let _ = writeln!(report.output, "Нарушений — {}", report.violations);
+    let _ = writeln!(
+        report.output,
+        "Проверена локальная модель. Xray, TUN, DNS и внешний трафик ОС не испытывались."
+    );
+    let _ = writeln!(report.output, "{BANNER}");
+    let mut out = std::io::stdout().lock();
+    if out
+        .write_all(report.output.as_bytes())
+        .and_then(|_| out.flush())
+        .is_err()
+    {
+        return ExitCode::FAILURE;
+    }
     if report.violations == 0 {
         ExitCode::SUCCESS
     } else {
@@ -23,43 +36,44 @@ pub fn run() -> ExitCode {
 #[derive(Default)]
 struct Report {
     violations: usize,
+    output: String,
 }
 
 impl Report {
     fn check(&mut self, pass: bool, description: &str) {
         if !pass {
             self.violations += 1;
-            eprintln!("Нарушение — {description}");
+            let _ = writeln!(std::io::stderr(), "Нарушение — {description}");
         }
     }
 
     fn route(&mut self, c: &Controller, label: &str, flow: Flow<'_>, expected: Decision) {
         let decision = c.decide(flow);
-        println!("{label} → {}", describe(decision));
+        let _ = writeln!(self.output, "{label} → {}", describe(decision));
         self.check(decision == expected, label);
     }
 
     fn blocked(&mut self, c: &Controller, label: &str, flow: Flow<'_>) {
         let decision = c.decide(flow);
-        println!("{label} → {}", describe(decision));
+        let _ = writeln!(self.output, "{label} → {}", describe(decision));
         self.check(matches!(decision, Decision::Block(_)), label);
     }
 
     fn scenario(&mut self) -> Result<(), Error> {
         let mut c = setup()?;
         let docker = request(Owner::Docker);
-        println!("1. Запуск и подтверждение готовности");
+        let _ = writeln!(self.output, "1. Запуск и подтверждение готовности");
         for (id, flow) in [(A, process(CHROME)), (B, process(FIREFOX)), (C, docker)] {
             issue(&mut c, Action::Connect(id))?;
-            show(c.state(id)?);
+            show(&mut self.output, c.state(id)?);
             self.blocked(&c, "До подтверждения", flow);
             confirm(&mut c, id)?;
-            show(c.state(id)?);
+            show(&mut self.output, c.state(id)?);
             self.check(c.state(id)?.transport == Transport::Available, "готовность");
         }
         let b = *c.state(B)?;
         let docker_state = *c.state(C)?;
-        println!("2. Правила приложений, деревьев и сайтов");
+        let _ = writeln!(self.output, "2. Правила приложений, деревьев и сайтов");
         let site = Destination::Confirmed("example.test");
         for (name, flow, expected) in [
             ("Chrome", process(CHROME), Decision::Via(A, Path::Tree)),
@@ -90,12 +104,13 @@ impl Report {
             self.route(&c, name, flow, expected);
         }
 
-        println!("3. Молчаливый отказ VPS A");
+        let _ = writeln!(self.output, "3. Молчаливый отказ VPS A");
         let before = *c.state(A)?;
         let token = c.begin_probe(A)?;
         let path = c.decide(process(CHROME));
         let delivered = delivery(path, Some(A));
-        println!(
+        let _ = writeln!(
+            self.output,
             "До распознавания — {}, доставка — {}, запусков A — {}",
             describe(path),
             yes_no(delivered),
@@ -123,27 +138,27 @@ impl Report {
         self.route(&c, "Docker", docker, Decision::Via(C, Path::Docker));
         retry_due(&mut c, A)?;
         confirm(&mut c, A)?;
-        show(c.state(A)?);
+        show(&mut self.output, c.state(A)?);
         self.check(
             c.state(A)?.resources == before.resources,
             "перезапуск при отказе VPS",
         );
 
-        println!("4. Раздельное восстановление движка и TUN");
+        let _ = writeln!(self.output, "4. Раздельное восстановление движка и TUN");
         for fault in [Fault::Engine, Fault::Tun] {
             let previous = *c.state(A)?;
             let late = c.begin_probe(A)?;
             c.fault(previous.instance, fault)?;
-            show(c.state(A)?);
+            show(&mut self.output, c.state(A)?);
             self.blocked(&c, "На время отказа", process(CHROME));
             retry_due(&mut c, A)?;
             let stale = c.finish_probe(late, healthy(A));
-            println!("Запоздалая проверка → {stale:?}");
+            let _ = writeln!(self.output, "Запоздалая проверка → {stale:?}");
             self.check(stale == Err(Error::StaleEvent), "старая проверка");
             self.blocked(&c, "До новой проверки", process(CHROME));
             confirm(&mut c, A)?;
             let current = c.state(A)?;
-            show(current);
+            show(&mut self.output, current);
             let mut expected = previous.resources;
             if fault == Fault::Engine {
                 expected.starts += 1;
@@ -164,7 +179,10 @@ impl Report {
             self.neighbors(&c, b, docker_state)?;
         }
 
-        println!("5. Ручная остановка и временный выбор для Chrome");
+        let _ = writeln!(
+            self.output,
+            "5. Ручная остановка и временный выбор для Chrome"
+        );
         issue(&mut c, Action::Stop(A))?;
         self.blocked(&c, "Остановка с блокировкой", process(CHROME));
         let until = c.now() + 5;
@@ -189,7 +207,8 @@ impl Report {
         for saved in [b, docker] {
             let id = saved.instance.route;
             let same = *c.state(id)? == saved;
-            println!(
+            let _ = writeln!(
+                self.output,
                 "{} — состояние и ресурсы сохранены — {}",
                 id.0,
                 yes_no(same)
@@ -224,7 +243,7 @@ fn describe(decision: Decision) -> String {
     }
 }
 
-fn show(s: &State) {
+fn show(output: &mut String, s: &State) {
     let r = s.resources;
     let recovery = match s.recovery {
         Recovery::Scheduled(timer) => format!("повтор в {} с", timer.due),
@@ -234,14 +253,16 @@ fn show(s: &State) {
         Recovery::ClockExhausted => "исчерпан диапазон виртуальных часов".into(),
         Recovery::NeedsConfig => "требуется исправить профиль".into(),
     };
-    println!(
+    let _ = writeln!(
+        output,
         "{} · поколение {} · защита {:?} · транспорт {:?} · {recovery}",
         s.instance.route.0, s.instance.generation, s.protection, s.transport
     );
     if let Some(fault) = s.last_fault {
-        println!("  Отказ — {fault:?}");
+        let _ = writeln!(output, "  Отказ — {fault:?}");
     }
-    println!(
+    let _ = writeln!(
+        output,
         "  Запусков движка {} · созданий TUN {} · созданий DNS {}",
         r.starts, r.tuns, r.dns
     );

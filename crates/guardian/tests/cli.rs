@@ -40,3 +40,34 @@ fn malformed_commands_do_not_echo_input() {
         assert_eq!(out.stderr, b"Usage: ng-sim demo\n");
     }
 }
+
+#[test]
+fn broken_output_is_an_io_failure_without_a_panic() {
+    use std::process::Stdio;
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_ng-sim"))
+        .arg("demo")
+        .stdout(Stdio::from(file))
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&result.stderr).contains("panicked"));
+}
+
+#[test]
+fn closed_pipes_are_reported_by_demo_and_worker() {
+    for command in ["demo", "__worker"] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let result = Command::new(env!("CARGO_BIN_EXE_ng-sim"))
+            .arg(command)
+            .stdout(writer)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        assert!(!String::from_utf8_lossy(&result.stderr).contains("panicked"));
+    }
+}

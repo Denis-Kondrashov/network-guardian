@@ -808,3 +808,64 @@ fn retained_resource_loss_while_stopped_is_repaired_only_on_connect() {
         assert_eq!(c.decide(process(IDE_GIT)), Decision::Via(A, Path::Tree));
     }
 }
+
+#[test]
+fn independent_stops_accept_the_same_snapshot_in_reverse_order() {
+    let mut c = online();
+    let v = c.version();
+    c.command(12, v, Action::Stop(A)).unwrap();
+    c.command(11, v, Action::Stop(B)).unwrap();
+    blocked(&c, CHROME);
+    blocked(&c, FIREFOX);
+    assert_eq!(
+        c.command(13, v, Action::Connect(B)),
+        Err(Error::StaleVersion)
+    );
+    assert_eq!(
+        c.decide(request(Owner::Docker)),
+        Decision::Via(C, Path::Docker)
+    );
+}
+
+#[test]
+fn a_refresh_is_invalid_at_its_own_deadline_and_afterwards() {
+    for time in [239, 240] {
+        let mut c = online();
+        c.advance(119).unwrap();
+        let token = c.begin_probe(A).unwrap();
+        c.advance(time).unwrap();
+        assert_eq!(c.finish_probe(token, healthy(A)), Err(Error::StaleEvent));
+        blocked(&c, CHROME);
+        retry_due(&mut c, A).unwrap();
+        confirm(&mut c, A).unwrap();
+    }
+}
+
+#[test]
+fn a_server_outage_affects_all_dependents_but_keeps_local_resources() {
+    let mut p = profile();
+    p.routes[1].hops = vec![ServerId(1)];
+    let mut c = Controller::new(p, ModelEngine::default(), ModelNetwork::default()).unwrap();
+    register_apps(&mut c).unwrap();
+    start_ready(&mut c, C).unwrap();
+    let docker = *c.state(C).unwrap();
+    for id in [A, B] {
+        issue(&mut c, Action::Connect(id)).unwrap();
+        let t = c.begin_probe(id).unwrap();
+        c.finish_probe(t, healthy(A)).unwrap();
+    }
+    c.server_down(ServerId(1)).unwrap();
+    for app in [CHROME, IDE_GIT, FIREFOX] {
+        blocked(&c, app);
+    }
+    for id in [B, A] {
+        retry_due(&mut c, id).unwrap();
+        let t = c.begin_probe(id).unwrap();
+        c.finish_probe(t, healthy(A)).unwrap();
+        let r = c.state(id).unwrap().resources;
+        assert_eq!((r.starts, r.tuns, r.dns), (1, 1, 1));
+    }
+    assert_eq!(c.decide(process(CHROME)), Decision::Via(A, Path::Tree));
+    assert_eq!(c.decide(process(FIREFOX)), Decision::Via(B, Path::Tree));
+    assert_eq!(*c.state(C).unwrap(), docker);
+}

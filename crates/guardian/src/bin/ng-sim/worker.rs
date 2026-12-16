@@ -12,12 +12,11 @@ fn remaining(deadline: Instant) -> io::Result<Duration> {
         .ok_or_else(|| io::Error::from(io::ErrorKind::TimedOut))
 }
 
-pub fn run() -> io::Result<()> {
+pub fn run(mut stdout: impl Write) -> io::Result<()> {
     let deadline = Instant::now() + Duration::from_secs(12);
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     listener.set_nonblocking(true)?;
     let port = listener.local_addr()?.port();
-    let mut stdout = io::stdout().lock();
     stdout.write_all(b"NG01")?;
     stdout.write_all(&port.to_be_bytes())?;
     stdout.flush()?;
