@@ -478,3 +478,333 @@ fn fault_sequences_never_escape_and_recovery_restores_service() {
         assert_eq!(c.decide(process(CHROME)), Decision::Via(A, Path::Tree));
     }
 }
+
+#[test]
+fn previous_coordinator_cannot_confirm_a_new_session() {
+    let mut old = setup().unwrap();
+    issue(&mut old, Action::Connect(A)).unwrap();
+    let token = old.begin_probe(A).unwrap();
+    let mut new = setup().unwrap();
+    issue(&mut new, Action::Connect(A)).unwrap();
+    let current = new.begin_probe(A).unwrap();
+    assert_eq!(new.finish_probe(token, healthy(A)), Err(Error::StaleEvent));
+    blocked(&new, CHROME);
+    new.finish_probe(current, healthy(A)).unwrap();
+    assert_eq!(new.decide(process(CHROME)), Decision::Via(A, Path::Tree));
+}
+
+#[test]
+fn timers_and_faults_are_local_to_the_coordinator() {
+    let mut old = online();
+    let mut new = online();
+    let instance = old.state(A).unwrap().instance;
+    old.fault(instance, Fault::Engine).unwrap();
+    new.fault(new.state(A).unwrap().instance, Fault::Engine)
+        .unwrap();
+    new.advance(1).unwrap();
+    assert_eq!(new.retry(old.timer(A).unwrap()), Err(Error::StaleEvent));
+    assert_eq!(new.fault(instance, Fault::Tun), Err(Error::StaleEvent));
+    retry_due(&mut new, A).unwrap();
+    confirm(&mut new, A).unwrap();
+}
+
+#[test]
+fn lost_probe_dispatch_cannot_stall_startup_or_recovery() {
+    let mut c = setup().unwrap();
+    issue(&mut c, Action::Connect(A)).unwrap();
+    for delay in [1, 2, 5] {
+        c.advance(c.now() + FRESHNESS - 1).unwrap();
+        assert!(c.timer(A).is_err());
+        c.advance(c.now() + 1).unwrap();
+        blocked(&c, CHROME);
+        assert_eq!(c.timer(A).unwrap().due, c.now() + delay);
+        retry_due(&mut c, A).unwrap();
+    }
+    confirm(&mut c, A).unwrap();
+    assert_eq!(c.state(A).unwrap().resources.starts, 1);
+    assert_eq!(c.decide(process(CHROME)), Decision::Via(A, Path::Tree));
+}
+
+#[test]
+fn virtual_clock_exhaustion_cannot_create_an_immediately_due_loop() {
+    let mut c = online();
+    c.advance(u64::MAX).unwrap();
+    blocked(&c, CHROME);
+    assert!(c.timer(A).is_err());
+    assert_eq!(
+        issue(
+            &mut c,
+            Action::AllowDirect(A, Group::Tree(CHROME), u64::MAX)
+        ),
+        Err(Error::InvalidGrant)
+    );
+    issue(&mut c, Action::Stop(A)).unwrap();
+    assert_eq!(issue(&mut c, Action::Connect(A)), Err(Error::Clock));
+    blocked(&c, CHROME);
+}
+
+#[test]
+fn fresh_background_probe_survives_expiry_of_previous_evidence() {
+    let mut c = online();
+    c.advance(FRESHNESS - 1).unwrap();
+    let refreshing = c.begin_probe(A).unwrap();
+    assert_eq!(c.decide(process(CHROME)), Decision::Via(A, Path::Tree));
+    c.advance(FRESHNESS).unwrap();
+    blocked(&c, CHROME);
+    c.finish_probe(refreshing, healthy(A)).unwrap();
+    assert_eq!(c.decide(process(CHROME)), Decision::Via(A, Path::Tree));
+    assert_eq!(c.state(A).unwrap().valid_until, Some(2 * FRESHNESS - 1));
+}
+
+#[test]
+fn delayed_consent_from_another_controller_is_rejected() {
+    let old = online();
+    let mut c = online();
+    let grant = Action::AllowDirect(A, Group::Tree(CHROME), 10);
+    assert_eq!(
+        c.command(90, old.version(), grant),
+        Err(Error::StaleVersion)
+    );
+    assert_eq!(c.decide(process(CHROME)), Decision::Via(A, Path::Tree));
+}
+
+#[test]
+fn surviving_engine_can_report_exit_after_tun_replacement() {
+    let mut c = online();
+    let engine = c.state(A).unwrap().instance;
+    c.resource_lost(engine, Fault::Tun).unwrap();
+    retry_due(&mut c, A).unwrap();
+    confirm(&mut c, A).unwrap();
+    let after_tun = c.state(A).unwrap().instance;
+    assert_ne!(after_tun, engine);
+    assert_eq!(c.resource_lost(engine, Fault::Tun), Err(Error::StaleEvent));
+    // The adapter received this identity at start and was never restarted.
+    c.resource_lost(engine, Fault::Engine).unwrap();
+    blocked(&c, CHROME);
+    retry_due(&mut c, A).unwrap();
+    confirm(&mut c, A).unwrap();
+    assert_eq!(
+        c.resource_lost(engine, Fault::Engine),
+        Err(Error::StaleEvent)
+    );
+    c.resource_lost(after_tun, Fault::Tun).unwrap();
+    blocked(&c, CHROME);
+    retry_due(&mut c, A).unwrap();
+    confirm(&mut c, A).unwrap();
+    c.resource_lost(engine, Fault::Dns).unwrap();
+    blocked(&c, CHROME);
+    retry_due(&mut c, A).unwrap();
+    confirm(&mut c, A).unwrap();
+    let r = c.state(A).unwrap().resources;
+    assert_eq!((r.starts, r.tuns, r.dns), (2, 3, 2));
+}
+
+#[test]
+fn grant_scope_survives_parent_exit_but_never_moves_to_a_new_process() {
+    let mut c = online();
+    let grant = Action::AllowDirect(A, Group::Tree(IDE), 10);
+    issue(&mut c, grant.clone()).unwrap();
+    let command = c.last_command();
+    let mut edit = profile();
+    edit.apps.retain(|(app, _)| *app != App::Ide);
+    assert_eq!(issue(&mut c, Action::Replace(edit)), Err(Error::WrongState));
+    issue(&mut c, Action::Dismiss(Dismissal::WindowClosed)).unwrap();
+    c.exit(IDE).unwrap();
+    for id in [
+        ProcessId {
+            generation: 2,
+            ..IDE
+        },
+        ProcessId {
+            launch: IDE.launch,
+            ..pid(90)
+        },
+    ] {
+        c.register(id, App::Ide, Origin::Controlled).unwrap();
+        blocked(&c, id);
+    }
+    blocked(&c, IDE);
+    assert_eq!(
+        c.decide(process(IDE_GIT)),
+        Decision::Direct(Direct::Temporary)
+    );
+    issue(&mut c, Action::AllowDirect(A, Group::Tree(CHROME), 20)).unwrap();
+    assert_eq!(c.state(A).unwrap().resources.direct_closures, 1);
+    blocked(&c, IDE_GIT);
+    assert_eq!(
+        c.decide(process(CHROME)),
+        Decision::Direct(Direct::Temporary)
+    );
+    issue(&mut c, Action::Stop(A)).unwrap();
+    assert_eq!(c.command(command, c.version(), grant), Err(Error::Replay));
+    blocked(&c, CHROME);
+    assert_eq!(c.state(A).unwrap().resources.direct_closures, 2);
+}
+
+#[test]
+fn maximum_deadline_and_command_numbers_do_not_wrap() {
+    let mut c = setup().unwrap();
+    c.advance(u64::MAX - 1).unwrap();
+    for until in [0, u64::MAX - 2, u64::MAX - 1] {
+        assert_eq!(
+            issue(&mut c, Action::AllowDirect(C, Group::Docker, until)),
+            Err(Error::InvalidGrant)
+        );
+    }
+    c.command(
+        u64::MAX,
+        c.version(),
+        Action::AllowDirect(C, Group::Docker, u64::MAX),
+    )
+    .unwrap();
+    assert_eq!(issue(&mut c, Action::Stop(C)), Err(Error::Replay));
+    assert_eq!(
+        c.decide(request(Owner::Docker)),
+        Decision::Direct(Direct::Temporary)
+    );
+    c.advance(u64::MAX).unwrap();
+    assert_eq!(
+        c.decide(request(Owner::Docker)),
+        Decision::Block(Block::Stopped)
+    );
+    assert_eq!(c.state(C).unwrap().resources.direct_closures, 1);
+}
+
+#[test]
+fn stop_during_checks_and_partial_start_is_repeatable() {
+    for failure in [
+        None,
+        Some(Operation::CreateTun),
+        Some(Operation::CreateDns),
+        Some(Operation::Start),
+    ] {
+        let mut c = Controller::new(
+            profile(),
+            ModelEngine::failing(A, failure),
+            ModelNetwork::failing(A, failure),
+        )
+        .unwrap();
+        register_apps(&mut c).unwrap();
+        let result = issue(&mut c, Action::Connect(A));
+        assert_eq!(result.err(), failure.map(Error::Adapter));
+        let timer = c.timer(A).ok();
+        let probe = c.begin_probe(A).ok();
+        assert_eq!(probe.is_some(), failure.is_none());
+        assert_eq!(issue(&mut c, Action::Connect(A)), Err(Error::WrongState));
+        issue(&mut c, Action::Stop(A)).unwrap();
+        let resources = c.state(A).unwrap().resources;
+        issue(&mut c, Action::Stop(A)).unwrap();
+        assert_eq!(c.state(A).unwrap().resources, resources);
+        if let Some(token) = probe {
+            assert_eq!(c.finish_probe(token, healthy(A)), Err(Error::StaleEvent));
+        }
+        if let Some(old) = timer {
+            c.advance(old.due).unwrap();
+            assert_eq!(c.retry(old), Err(Error::StaleEvent));
+        }
+        blocked(&c, CHROME);
+        start_ready(&mut c, A).unwrap();
+        let r = c.state(A).unwrap().resources;
+        assert_eq!(
+            (r.starts, r.tuns, r.dns),
+            (1 + u64::from(failure.is_none()), 1, 1)
+        );
+        assert_eq!(c.decide(process(CHROME)), Decision::Via(A, Path::Tree));
+    }
+}
+
+#[test]
+fn policy_change_during_recovery_supersedes_only_affected_timer() {
+    let mut c = online();
+    for id in [A, B] {
+        c.fault(c.state(id).unwrap().instance, Fault::Offline)
+            .unwrap();
+    }
+    let old = c.timer(A).unwrap();
+    let other = *c.state(B).unwrap();
+    let mut removed = profile();
+    removed.routes.remove(0);
+    assert_eq!(
+        issue(&mut c, Action::Replace(removed)),
+        Err(Error::UnknownRoute)
+    );
+    let mut changed = profile();
+    changed.routes[0].hops = vec![ServerId(2)];
+    assert_eq!(
+        issue(&mut c, Action::Replace(changed)),
+        Err(Error::TopologyChange)
+    );
+    assert_eq!(c.timer(A).unwrap(), old);
+    let mut updated = profile();
+    updated.apps.push((App::Other, A));
+    issue(&mut c, Action::Replace(updated)).unwrap();
+    assert_eq!(*c.state(B).unwrap(), other);
+    c.advance(old.due).unwrap();
+    assert_eq!(c.retry(old), Err(Error::StaleEvent));
+    retry_due(&mut c, A).unwrap();
+    confirm(&mut c, A).unwrap();
+    assert_eq!(c.decide(process(CHROME)), Decision::Via(A, Path::Tree));
+    blocked(&c, FIREFOX);
+}
+
+#[test]
+fn prolonged_outage_and_lost_rechecks_obey_backoff() {
+    let mut c = online();
+    let before = *c.state(A).unwrap();
+    c.fault(before.instance, Fault::Offline).unwrap();
+    for n in 0..2000 {
+        let delay = [1, 2, 5, 10, 30, 60][n.min(5)];
+        assert_eq!(c.timer(A).unwrap().due, c.now() + delay);
+        retry_due(&mut c, A).unwrap();
+        let token = c.begin_probe(A).unwrap();
+        if n % 10 == 0 {
+            c.advance(c.now() + FRESHNESS).unwrap();
+            assert_eq!(c.finish_probe(token, healthy(A)), Err(Error::StaleEvent));
+        } else {
+            c.finish_probe(
+                token,
+                Probe {
+                    exit: None,
+                    ..healthy(A)
+                },
+            )
+            .unwrap();
+        }
+        blocked(&c, CHROME);
+        assert_eq!(before.resources, c.state(A).unwrap().resources);
+    }
+    retry_due(&mut c, A).unwrap();
+    confirm(&mut c, A).unwrap();
+    assert_eq!(c.decide(process(CHROME)), Decision::Via(A, Path::Tree));
+    c.fault(before.instance, Fault::Offline).unwrap();
+    assert_eq!(c.timer(A).unwrap().due, c.now() + 1);
+}
+
+#[test]
+fn retained_resource_loss_while_stopped_is_repaired_only_on_connect() {
+    for temporary in [false, true] {
+        let mut c = online();
+        let owner = c.state(A).unwrap().instance;
+        let action = if temporary {
+            Action::AllowDirect(A, Group::Tree(IDE), 5)
+        } else {
+            Action::Stop(A)
+        };
+        issue(&mut c, action).unwrap();
+        c.resource_lost(owner, Fault::Tun).unwrap();
+        c.resource_lost(owner, Fault::Dns).unwrap();
+        assert_eq!(c.resource_lost(owner, Fault::Tun), Err(Error::StaleEvent));
+        assert_eq!(
+            c.resource_lost(owner, Fault::Engine),
+            Err(Error::StaleEvent)
+        );
+        assert!(c.timer(A).is_err());
+        blocked(&c, CHROME);
+        c.advance(5).unwrap();
+        blocked(&c, IDE_GIT);
+        start_ready(&mut c, A).unwrap();
+        let r = c.state(A).unwrap().resources;
+        assert_eq!((r.starts, r.tuns, r.dns), (2, 2, 2));
+        assert_eq!(c.decide(process(IDE_GIT)), Decision::Via(A, Path::Tree));
+    }
+}

@@ -231,6 +231,7 @@ fn show(s: &State) {
         Recovery::Idle => "восстановление не требуется".into(),
         Recovery::Running => "восстановление".into(),
         Recovery::Rechecking => "ожидание проверки".into(),
+        Recovery::ClockExhausted => "исчерпан диапазон виртуальных часов".into(),
         Recovery::NeedsConfig => "требуется исправить профиль".into(),
     };
     println!(

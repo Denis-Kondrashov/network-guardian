@@ -28,6 +28,7 @@ pub enum Recovery {
     Running,
     Rechecking,
     NeedsConfig,
+    ClockExhausted,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,18 +90,21 @@ pub struct State {
     expected_exit: Ipv4Addr,
     sequence: u64,
     pending: Option<Token>,
+    dispatch_by: Option<u64>,
     backoff: usize,
-    engine: bool,
-    tun: bool,
-    dns: bool,
+    // Route generation at creation of each still-owned resource.
+    engine: Option<u64>,
+    tun: Option<u64>,
+    dns: Option<u64>,
     replace_engine: bool,
-    pub(super) direct_open: bool,
+    direct_open: bool,
 }
 
 impl State {
-    pub(super) fn new(route: RouteId, expected_exit: Ipv4Addr) -> Self {
+    pub(super) fn new(session: u64, route: RouteId, expected_exit: Ipv4Addr) -> Self {
         Self {
             instance: Instance {
+                session,
                 route,
                 generation: 0,
             },
@@ -121,10 +125,11 @@ impl State {
             expected_exit,
             sequence: 0,
             pending: None,
+            dispatch_by: None,
             backoff: 0,
-            engine: false,
-            tun: false,
-            dns: false,
+            engine: None,
+            tun: None,
+            dns: None,
             replace_engine: false,
             direct_open: false,
         }
@@ -142,9 +147,9 @@ impl State {
             Intent::Connected
                 if self.transport == Transport::Available
                     && self.valid_until.is_some_and(|until| now < until)
-                    && self.engine
-                    && self.tun
-                    && self.dns
+                    && self.engine.is_some()
+                    && self.tun.is_some()
+                    && self.dns.is_some()
                     && !self.direct_open =>
             {
                 Access::Ready
@@ -153,7 +158,40 @@ impl State {
         }
     }
 
+    pub(super) fn needs_cleanup(&self) -> bool {
+        self.direct_open || (self.intent == Intent::Stopped && self.engine.is_some())
+    }
+
+    pub(super) fn resource_lost(
+        &mut self,
+        source: Instance,
+        reason: Fault,
+        now: u64,
+    ) -> Result<(), Error> {
+        let owner = match reason {
+            Fault::Engine => self.engine,
+            Fault::Tun => self.tun,
+            Fault::Dns => self.dns,
+            _ => None,
+        };
+        if source.session != self.instance.session || owner != Some(source.generation) {
+            return Err(Error::StaleEvent);
+        }
+        if self.intent == Intent::Connected {
+            self.fail(reason, now);
+        } else {
+            // Forget lost cached resources without reconnecting a stopped route.
+            match reason {
+                Fault::Tun => self.tun = None,
+                Fault::Dns => self.dns = None,
+                _ => return Err(Error::WrongState),
+            }
+        }
+        Ok(())
+    }
+
     fn invalidate(&mut self) {
+        self.dispatch_by = None;
         self.pending = None;
         self.valid_until = None;
     }
@@ -165,10 +203,14 @@ impl State {
         ) {
             return;
         }
+        let Some(due) = now.checked_add(DELAYS[self.backoff]) else {
+            self.recovery = Recovery::ClockExhausted;
+            return;
+        };
         self.sequence += 1;
         self.recovery = Recovery::Scheduled(Timer {
             instance: self.instance,
-            due: now.saturating_add(DELAYS[self.backoff]),
+            due,
             sequence: self.sequence,
         });
         self.backoff = (self.backoff + 1).min(DELAYS.len() - 1);
@@ -183,8 +225,8 @@ impl State {
         };
         match reason {
             Fault::Engine => self.replace_engine = true,
-            Fault::Tun => self.tun = false,
-            Fault::Dns => self.dns = false,
+            Fault::Tun => self.tun = None,
+            Fault::Dns => self.dns = None,
             Fault::Protection => self.protection = Protection::Broken,
             Fault::WrongExit => self.recovery = Recovery::NeedsConfig,
             _ => (),
@@ -194,9 +236,28 @@ impl State {
 
     pub(super) fn expire(&mut self, now: u64) {
         if self.pending.is_some_and(|p| now >= p.expires)
-            || self.valid_until.is_some_and(|until| now >= until)
+            || self.dispatch_by.is_some_and(|by| now >= by)
         {
             self.fail(Fault::Expired, now);
+        } else if self.valid_until.is_some_and(|until| now >= until) {
+            if self.pending.is_some() {
+                // Only the previous evidence expired. Deny until the newer probe finishes.
+                self.valid_until = None;
+                self.transport = Transport::Checking;
+            } else {
+                self.fail(Fault::Expired, now);
+            }
+        }
+    }
+
+    fn await_probe(&mut self, now: u64) {
+        self.dispatch_by = now.checked_add(FRESHNESS);
+        if self.dispatch_by.is_some() {
+            self.transport = Transport::Starting;
+            self.recovery = Recovery::Rechecking;
+        } else {
+            self.transport = Transport::Unavailable;
+            self.recovery = Recovery::ClockExhausted;
         }
     }
 
@@ -213,6 +274,7 @@ impl State {
             sequence: self.sequence,
             expires,
         };
+        self.dispatch_by = None;
         self.pending = Some(token);
         if self.transport == Transport::Starting {
             self.transport = Transport::Checking;
@@ -228,8 +290,12 @@ impl State {
         self.pending = None;
         // Preserve all local losses, even if the same observation failed several checks.
         self.replace_engine |= !proof.engine;
-        self.tun &= proof.tun;
-        self.dns &= proof.dns;
+        if !proof.tun {
+            self.tun = None;
+        }
+        if !proof.dns {
+            self.dns = None;
+        }
         let fault = if proof.exit.is_some_and(|exit| exit != self.expected_exit) {
             Some(Fault::WrongExit)
         } else if proof.protection != Protection::Confirmed {
@@ -277,9 +343,9 @@ impl State {
             self.resources.direct_closures += 1;
             self.direct_open = false;
         }
-        if self.engine {
+        if self.engine.is_some() {
             engine.stop(self.instance.route)?;
-            self.engine = false;
+            self.engine = None;
         }
         Ok(())
     }
@@ -295,7 +361,7 @@ impl State {
         network: &mut impl NetworkIsolation,
         now: u64,
     ) -> Result<(), Error> {
-        if self.direct_open || self.engine {
+        if self.needs_cleanup() {
             self.stop(engine, network)?;
         }
         self.intent = Intent::Connected;
@@ -326,8 +392,14 @@ impl State {
         now: u64,
     ) -> Result<(), Error> {
         self.invalidate();
+        if now.checked_add(FRESHNESS).is_none() {
+            self.recovery = Recovery::ClockExhausted;
+            self.transport = Transport::Unavailable;
+            return Err(Error::Clock);
+        }
         self.recovery = Recovery::Running;
-        if !self.engine || self.replace_engine || !self.tun || !self.dns {
+        if self.engine.is_none() || self.replace_engine || self.tun.is_none() || self.dns.is_none()
+        {
             self.instance.generation += 1;
             self.protection = Protection::Unknown;
         }
@@ -336,8 +408,7 @@ impl State {
             self.schedule(now);
             return Err(err);
         }
-        self.transport = Transport::Starting;
-        self.recovery = Recovery::Rechecking;
+        self.await_probe(now);
         Ok(())
     }
 
@@ -348,46 +419,47 @@ impl State {
     ) -> Result<(), Error> {
         if self.replace_engine {
             engine.stop(self.instance.route)?;
-            self.engine = false;
+            self.engine = None;
             self.replace_engine = false;
         }
-        if !self.tun {
+        if self.tun.is_none() {
             network.create_tun(self.instance)?;
             self.resources.tuns += 1;
-            self.tun = true;
+            self.tun = Some(self.instance.generation);
         }
-        if !self.dns {
+        if self.dns.is_none() {
             network.create_dns(self.instance)?;
             self.resources.dns += 1;
-            self.dns = true;
+            self.dns = Some(self.instance.generation);
         }
-        if !self.engine {
+        if self.engine.is_none() {
             engine.start(self.instance)?;
             self.resources.starts += 1;
-            self.engine = true;
+            self.engine = Some(self.instance.generation);
         }
         Ok(())
     }
 
-    pub(super) fn supersede_events(&mut self) {
+    pub(super) fn supersede_events(&mut self, now: u64) {
         if let Recovery::Scheduled(timer) = &mut self.recovery {
             self.sequence += 1;
             timer.sequence = self.sequence;
         }
         if self.pending.take().is_some() {
-            self.recovery = Recovery::Rechecking;
-            self.transport = Transport::Starting;
             self.valid_until = None;
+            self.await_probe(now);
         }
     }
 
-    pub(super) fn recheck(&mut self) {
-        self.supersede_events();
+    pub(super) fn recheck(&mut self, now: u64) {
+        self.supersede_events(now);
         self.invalidate();
         self.protection = Protection::Unknown;
-        if matches!(self.transport, Transport::Available | Transport::Checking) {
-            self.transport = Transport::Starting;
-            self.recovery = Recovery::Rechecking;
+        if matches!(
+            self.transport,
+            Transport::Available | Transport::Checking | Transport::Starting
+        ) {
+            self.await_probe(now);
         }
     }
 }

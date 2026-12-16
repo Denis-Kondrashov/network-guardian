@@ -11,23 +11,34 @@ pub struct Profile {
     pub sites: Vec<(String, RouteId)>,
 }
 
-impl Profile {
+pub(crate) struct Rules {
+    apps: BTreeMap<App, RouteId>,
+    sites: BTreeMap<String, RouteId>,
+    docker: RouteId,
+}
+
+impl Rules {
     pub(crate) fn same_rules_for(&self, other: &Self, id: RouteId) -> bool {
-        let on_route = |route: RouteId| route == id;
-        on_route(self.docker) == on_route(other.docker)
+        (self.docker == id) == (other.docker == id)
             && self
                 .apps
                 .iter()
-                .filter(|(_, r)| on_route(*r))
-                .eq(other.apps.iter().filter(|(_, r)| on_route(*r)))
+                .filter(|(_, r)| **r == id)
+                .eq(other.apps.iter().filter(|(_, r)| **r == id))
             && self
                 .sites
                 .iter()
-                .filter(|(_, r)| on_route(*r))
-                .eq(other.sites.iter().filter(|(_, r)| on_route(*r)))
+                .filter(|(_, r)| **r == id)
+                .eq(other.sites.iter().filter(|(_, r)| **r == id))
+    }
+}
+
+impl Profile {
+    pub fn validate(&self) -> Result<(), Error> {
+        self.compile().map(|_| ())
     }
 
-    pub fn validate(&self) -> Result<(), Error> {
+    pub(crate) fn compile(&self) -> Result<Rules, Error> {
         let mut servers = BTreeSet::new();
         let mut routes = BTreeSet::new();
         if self.servers.is_empty() || self.routes.is_empty() {
@@ -49,13 +60,13 @@ impl Profile {
                 _ => return Err(Error::UnsupportedChain),
             }
         }
-        let mut apps = BTreeSet::new();
-        let mut sites = BTreeSet::new();
+        let mut apps = BTreeMap::new();
+        let mut sites = BTreeMap::new();
         for (app, id) in &self.apps {
             if !routes.contains(id) {
                 return Err(Error::UnknownRoute);
             }
-            if !apps.insert(app) {
+            if apps.insert(*app, *id).is_some() {
                 return Err(Error::Duplicate);
             }
         }
@@ -66,29 +77,47 @@ impl Profile {
             if !routes.contains(id) {
                 return Err(Error::UnknownRoute);
             }
-            if !sites.insert(domain(site).ok_or(Error::InvalidDomain)?) {
+            if sites
+                .insert(domain(site).ok_or(Error::InvalidDomain)?, *id)
+                .is_some()
+            {
                 return Err(Error::Duplicate);
             }
         }
-        Ok(())
+        Ok(Rules {
+            apps,
+            sites,
+            docker: self.docker,
+        })
     }
 }
 
 fn domain(name: &str) -> Option<String> {
     let name = name.strip_suffix('.').unwrap_or(name);
-    // An address, including a shortened numeric form, is not domain evidence.
-    if name.rsplit('.').next()?.bytes().all(|b| b.is_ascii_digit()) {
+    if name.len() > 253 || !name.is_ascii() {
         return None;
     }
-    let valid = name.len() <= 253
-        && name.split('.').all(|label| {
-            (1..=63).contains(&label.len())
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        });
+    // Reject numeric and hexadecimal address forms. IDNA is outside this model.
+    let last = name.rsplit('.').next()?;
+    if last.bytes().all(|b| b.is_ascii_digit())
+        || last
+            .strip_prefix("0x")
+            .or_else(|| last.strip_prefix("0X"))
+            .is_some_and(|digits| digits.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return None;
+    }
+    let valid = name.split('.').all(|label| {
+        (1..=63).contains(&label.len())
+            && !label
+                .get(..4)
+                .is_some_and(|s| s.eq_ignore_ascii_case("xn--"))
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    });
     valid.then(|| name.to_ascii_lowercase())
 }
 
@@ -96,14 +125,15 @@ fn domain(name: &str) -> Option<String> {
 struct Lineage {
     root: ProcessId,
     controlled: bool,
-    // Keep ancestry even when the parent exits. Never reconstruct it from a PID.
+    app: App,
+    // Only distinct ancestor applications matter for mandatory bindings.
     apps: Vec<App>,
 }
 
 #[derive(Default)]
 pub struct Processes {
     live: BTreeMap<ProcessId, Lineage>,
-    seen: BTreeSet<ProcessId>,
+    latest: BTreeMap<u32, ProcessId>,
 }
 
 impl Processes {
@@ -111,7 +141,12 @@ impl Processes {
         if id.pid == 0 || id.launch == 0 || id.generation == 0 {
             return Err(Error::InvalidProcess);
         }
-        if self.seen.contains(&id) || self.live.keys().any(|p| p.pid == id.pid) {
+        // A PID generation must increase even if the launch identifier changes.
+        if self
+            .latest
+            .get(&id.pid)
+            .is_some_and(|old| self.live.contains_key(old) || id.generation <= old.generation)
+        {
             return Err(Error::Duplicate);
         }
         let mut lineage = match origin {
@@ -119,11 +154,15 @@ impl Processes {
             _ => Lineage {
                 root: id,
                 controlled: origin == Origin::Controlled,
+                app,
                 apps: vec![],
             },
         };
-        lineage.apps.push(app);
-        self.seen.insert(id);
+        lineage.app = app;
+        if !lineage.apps.contains(&app) {
+            lineage.apps.push(app);
+        }
+        self.latest.insert(id.pid, id);
         self.live.insert(id, lineage);
         Ok(())
     }
@@ -135,7 +174,7 @@ impl Processes {
             .ok_or(Error::InvalidProcess)
     }
 
-    pub(crate) fn supports(&self, profile: &Profile, group: Group, route: RouteId) -> bool {
+    pub(crate) fn supports(&self, profile: &Rules, group: Group, route: RouteId) -> bool {
         match group {
             Group::Docker => profile.docker == route,
             Group::Tree(root) => self
@@ -146,10 +185,10 @@ impl Processes {
     }
 }
 
-fn binding(profile: &Profile, tree: &Lineage) -> Result<Option<RouteId>, Block> {
+fn binding(profile: &Rules, tree: &Lineage) -> Result<Option<RouteId>, Block> {
     let mut selected = None;
-    for (app, route) in &profile.apps {
-        if tree.apps.contains(app) {
+    for app in &tree.apps {
+        if let Some(route) = profile.apps.get(app) {
             if !tree.controlled {
                 return Err(Block::Uncontrolled);
             }
@@ -162,24 +201,25 @@ fn binding(profile: &Profile, tree: &Lineage) -> Result<Option<RouteId>, Block> 
     Ok(selected)
 }
 
-fn site_route(profile: &Profile, target: Destination<'_>) -> Result<Option<RouteId>, Block> {
+fn site_route(profile: &Rules, target: Destination<'_>) -> Result<Option<RouteId>, Block> {
     let name = match target {
         Destination::OutsideRules => return Ok(None),
         Destination::Ambiguous => return Err(Block::UncertainDestination),
         Destination::Confirmed(value) => domain(value).ok_or(Block::UncertainDestination)?,
     };
     let mut selected = None;
-    for (site, id) in &profile.sites {
-        let suffix = domain(site).ok_or(Block::UncertainDestination)?;
-        if name
-            .strip_suffix(&suffix)
-            .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.'))
-        {
-            if selected.is_some_and(|route| route != *id) {
+    let mut suffix = name.as_str();
+    loop {
+        if let Some(&id) = profile.sites.get(suffix) {
+            if selected.is_some_and(|route| route != id) {
                 return Err(Block::Conflict);
             }
-            selected = Some(*id);
+            selected = Some(id);
         }
+        let Some((_, rest)) = suffix.split_once('.') else {
+            break;
+        };
+        suffix = rest;
     }
     Ok(selected)
 }
@@ -192,7 +232,7 @@ pub(crate) enum Access {
 }
 
 fn resolve(
-    profile: &Profile,
+    profile: &Rules,
     processes: &Processes,
     flow: Flow<'_>,
 ) -> Result<Option<(RouteId, Path, Option<Group>)>, Block> {
@@ -206,7 +246,7 @@ fn resolve(
     };
     let tree = processes.live.get(&id).ok_or(Block::UnknownOwner)?;
     if let Owner::Reuse(_, app) = flow.owner {
-        if tree.apps.last() != Some(&app) {
+        if tree.app != app {
             return Err(Block::UnknownOwner);
         }
     }
@@ -218,7 +258,7 @@ fn resolve(
 
 // The controller supplies a validated profile and a read-only snapshot lookup.
 pub(crate) fn decide(
-    profile: &Profile,
+    profile: &Rules,
     processes: &Processes,
     flow: Flow<'_>,
     access: impl Fn(RouteId) -> Option<Access>,

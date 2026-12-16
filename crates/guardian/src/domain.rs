@@ -20,6 +20,7 @@ pub struct RouteSpec {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Instance {
+    pub(crate) session: u64,
     pub route: RouteId,
     pub generation: u64,
 }
@@ -32,6 +33,8 @@ pub enum App {
     Terminal,
     Git,
     Python,
+    Node,
+    Custom(u32),
     DockerCli,
     Other,
 }
@@ -133,6 +136,7 @@ pub enum Error {
     WrongState,
     InvalidGrant,
     Clock,
+    SessionExhausted,
     TopologyChange,
     Adapter(Operation),
 }

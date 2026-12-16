@@ -5,6 +5,14 @@ use crate::domain::*;
 use crate::policy::{self, Access, Processes, Profile};
 pub use route::*;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Opaque command precondition. A new coordinator never reuses old consent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Version {
+    session: u64,
+    revision: u128,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub enum Dismissal {
@@ -24,19 +32,26 @@ pub enum Action {
 }
 
 pub struct Coordinator<E, N> {
-    profile: Profile,
+    rules: policy::Rules,
+    servers: Vec<Server>,
+    specs: Vec<RouteSpec>,
     processes: Processes,
     routes: BTreeMap<RouteId, State>,
     engine: E,
     network: N,
     now: u64,
-    version: u64,
+    version: Version,
     last_id: u64,
 }
 
 impl<E: Engine, N: NetworkIsolation> Coordinator<E, N> {
     pub fn new(profile: Profile, engine: E, network: N) -> Result<Self, Error> {
-        profile.validate()?;
+        let rules = profile.compile()?;
+        // Process-local uniqueness only. No route or policy state is shared.
+        static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
+        let session = NEXT_SESSION
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| Error::SessionExhausted)?;
         let mut routes = BTreeMap::new();
         for spec in &profile.routes {
             let server = profile
@@ -44,16 +59,21 @@ impl<E: Engine, N: NetworkIsolation> Coordinator<E, N> {
                 .iter()
                 .find(|server| Some(&server.id) == spec.hops.first())
                 .ok_or(Error::UnknownServer)?;
-            routes.insert(spec.id, State::new(spec.id, server.exit));
+            routes.insert(spec.id, State::new(session, spec.id, server.exit));
         }
         Ok(Self {
-            profile,
+            rules,
+            servers: profile.servers,
+            specs: profile.routes,
             processes: Processes::default(),
             routes,
             engine,
             network,
             now: 0,
-            version: 0,
+            version: Version {
+                session,
+                revision: 0,
+            },
             last_id: 0,
         })
     }
@@ -72,7 +92,7 @@ impl<E: Engine, N: NetworkIsolation> Coordinator<E, N> {
     pub fn now(&self) -> u64 {
         self.now
     }
-    pub fn version(&self) -> u64 {
+    pub fn version(&self) -> Version {
         self.version
     }
     pub fn last_command(&self) -> u64 {
@@ -88,13 +108,16 @@ impl<E: Engine, N: NetworkIsolation> Coordinator<E, N> {
     }
 
     pub fn decide(&self, flow: Flow<'_>) -> Decision {
-        policy::decide(&self.profile, &self.processes, flow, |id| {
+        policy::decide(&self.rules, &self.processes, flow, |id| {
             self.routes.get(&id).map(|s| s.access(self.now))
         })
     }
 
     /// Command IDs increase across all clients of the simulated controller.
-    pub fn command(&mut self, id: u64, expected: u64, action: Action) -> Result<(), Error> {
+    pub fn command(&mut self, id: u64, expected: Version, action: Action) -> Result<(), Error> {
+        if expected.session != self.version.session {
+            return Err(Error::StaleVersion);
+        }
         if id <= self.last_id {
             return Err(Error::Replay);
         }
@@ -105,22 +128,20 @@ impl<E: Engine, N: NetworkIsolation> Coordinator<E, N> {
         match action {
             Action::Dismiss(_) => Ok(()),
             Action::Replace(candidate) => {
-                candidate.validate()?;
-                if candidate.servers != self.profile.servers
-                    || candidate.routes != self.profile.routes
-                {
+                let rules = candidate.compile()?;
+                if candidate.servers != self.servers || candidate.routes != self.specs {
                     return Err(Error::TopologyChange);
                 }
-                if self.routes.values().any(|s| s.direct_open) {
+                if self.routes.values().any(State::needs_cleanup) {
                     return Err(Error::WrongState);
                 }
                 for (&route, state) in &mut self.routes {
-                    if !self.profile.same_rules_for(&candidate, route) {
-                        state.supersede_events();
+                    if !self.rules.same_rules_for(&rules, route) {
+                        state.supersede_events(self.now);
                     }
                 }
-                self.profile = candidate;
-                self.version += 1;
+                self.rules = rules;
+                self.version.revision += 1;
                 Ok(())
             }
             Action::Connect(route) => {
@@ -128,20 +149,20 @@ impl<E: Engine, N: NetworkIsolation> Coordinator<E, N> {
                 if state.intent == Intent::Connected {
                     return Err(Error::WrongState);
                 }
-                self.version += 1;
+                self.version.revision += 1;
                 state.connect(&mut self.engine, &mut self.network, self.now)
             }
             Action::Stop(route) => {
                 let state = self.routes.get_mut(&route).ok_or(Error::UnknownRoute)?;
-                self.version += 1;
+                self.version.revision += 1;
                 state.stop(&mut self.engine, &mut self.network)
             }
             Action::AllowDirect(route, group, until) => {
                 let state = self.routes.get_mut(&route).ok_or(Error::UnknownRoute)?;
-                if until <= self.now || !self.processes.supports(&self.profile, group, route) {
+                if until <= self.now || !self.processes.supports(&self.rules, group, route) {
                     return Err(Error::InvalidGrant);
                 }
-                self.version += 1;
+                self.version.revision += 1;
                 state.stop(&mut self.engine, &mut self.network)?;
                 state.grant(group, until);
                 Ok(())
@@ -178,6 +199,15 @@ impl<E: Engine, N: NetworkIsolation> Coordinator<E, N> {
         Ok(())
     }
 
+    /// Adapter notification for a resource still owned by its creation instance.
+    /// Unlike a route snapshot this identity survives unrelated route repairs.
+    pub fn resource_lost(&mut self, owner: Instance, reason: Fault) -> Result<(), Error> {
+        self.routes
+            .get_mut(&owner.route)
+            .ok_or(Error::UnknownRoute)?
+            .resource_lost(owner, reason, self.now)
+    }
+
     pub fn retry(&mut self, timer: Timer) -> Result<(), Error> {
         self.routes
             .get_mut(&timer.instance.route)
@@ -194,7 +224,7 @@ impl<E: Engine, N: NetworkIsolation> Coordinator<E, N> {
         for state in self.routes.values_mut() {
             state.expire(to);
             if matches!(state.intent, Intent::Temporary { until, .. } if to >= until) {
-                self.version += 1;
+                self.version.revision += 1;
                 // A cleanup error on A must never postpone revocation on B.
                 result = result.and(state.stop(&mut self.engine, &mut self.network));
             }
@@ -204,13 +234,13 @@ impl<E: Engine, N: NetworkIsolation> Coordinator<E, N> {
 
     /// Simulate loss of controller observations, keeping the inventory of local workers.
     pub fn restart(&mut self) -> Result<(), Error> {
-        self.version += 1;
+        self.version.revision += 1;
         let mut result = Ok(());
         for state in self.routes.values_mut() {
-            if matches!(state.intent, Intent::Temporary { .. }) {
+            if state.needs_cleanup() {
                 result = result.and(state.stop(&mut self.engine, &mut self.network));
             } else {
-                state.recheck();
+                state.recheck(self.now);
             }
         }
         result
