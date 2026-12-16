@@ -1,0 +1,16 @@
+/target/
+**/target/
+.env
+.env.*
+!.env.example
+/private/
+/secrets/
+/local/
+*.key
+*.p12
+*.pfx
+*.pcap
+*.pcapng
+*.log
+*.swp
+.DS_Store
