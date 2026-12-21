@@ -32,6 +32,20 @@ struct Shared {
 }
 
 impl Shared {
+    fn tick(c: &mut Coordinator, now: u64) {
+        // Per-route errors are sticky in State. They must not silence other timers.
+        let _ = c.advance(now);
+        for s in c.routes.values_mut() {
+            if let Recovery::Scheduled(timer) = s.recovery {
+                if timer.due <= now {
+                    if let Err(e) = s.repair(timer, now) {
+                        s.error = Some(e);
+                    }
+                }
+            }
+        }
+    }
+
     fn lock(&self) -> Result<MutexGuard<'_, Coordinator>, Error> {
         if self.closing.load(Ordering::Acquire) {
             return Err(Error::Executor);
@@ -39,17 +53,7 @@ impl Shared {
         let mut c = self.model.lock().map_err(|_| Error::Executor)?;
         let now = self.clock.now();
         if now > c.now {
-            // Per-route errors are sticky in State. They must not silence other timers.
-            let _ = c.advance(now);
-            for s in c.routes.values_mut() {
-                if let Recovery::Scheduled(timer) = s.recovery {
-                    if timer.due <= now {
-                        if let Err(e) = s.repair(timer, now) {
-                            s.error = Some(e);
-                        }
-                    }
-                }
-            }
+            Self::tick(&mut c, now);
         }
         Ok(c)
     }
@@ -93,13 +97,36 @@ pub struct Service {
 }
 
 impl Service {
+    /// Attaching executors cannot attest to a previous adapter's inventory.
+    /// Reconcile before allowing a new probe. Never carry over direct consent.
     pub fn start(
-        c: Coordinator,
+        mut c: Coordinator,
         clock: Clock,
         mut factory: impl FnMut(RouteId) -> Box<dyn Adapter>,
     ) -> Result<Self, Error> {
-        if c.model.is_some() || clock.now() < c.now {
+        let now = clock.now();
+        if c.model.is_some() || now < c.now {
             return Err(Error::WrongState);
+        }
+        Shared::tick(&mut c, now);
+        for state in c.routes.values_mut() {
+            let result = if state.grant_pending_or_active() {
+                Coordinator::invalidate_commands(&mut c.version, state);
+                state.stop(None, now)
+            } else if state.work.is_none()
+                && matches!(
+                    state.transport,
+                    Transport::Starting | Transport::Checking | Transport::Available
+                )
+            {
+                Coordinator::invalidate_commands(&mut c.version, state);
+                state.recheck(now)
+            } else {
+                continue;
+            };
+            if let Err(error) = result {
+                state.error = Some(error);
+            }
         }
         let routes: Vec<_> = c.routes.keys().copied().collect();
         let mut service = Self {

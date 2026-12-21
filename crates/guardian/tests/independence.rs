@@ -672,3 +672,61 @@ fn a_live_profile_swap_does_not_stall_expiration_or_consume_neighbor_evidence() 
     r.confirm(A);
     r.close();
 }
+
+#[test]
+fn service_cannot_reuse_evidence_from_detached_adapters() {
+    let mut c = Coordinator::deferred(profile()).unwrap();
+    register_apps(&mut c).unwrap();
+    for (id, action) in [
+        (A, Action::Connect(A)),
+        (B, Action::AllowDirect(B, Group::Tree(FIREFOX), 30)),
+        (C, Action::Connect(C)),
+    ] {
+        let mut detached = Inventory::default();
+        issue(&mut c, action).unwrap();
+        while let Some(w) = c.state(id).unwrap().work {
+            c.complete(w, detached.apply(w, 0)).unwrap();
+        }
+    }
+    confirm(&mut c, A).unwrap();
+    c.fault(c.state(C).unwrap().instance, Fault::Path).unwrap();
+    let due = c.timer(C).unwrap().due;
+    c.advance(due).unwrap();
+    let token = c.begin_probe(A).unwrap();
+    let version = c.version();
+    assert_eq!(c.decide(process(CHROME)), group(A).2);
+    assert_eq!(
+        c.decide(process(FIREFOX)),
+        Decision::Direct(Direct::Temporary)
+    );
+    let mut service = Service::start(c, Clock::Manual(Arc::new(AtomicU64::new(due))), |_| {
+        Box::new(Inventory::default())
+    })
+    .unwrap();
+    for id in [A, B, C] {
+        assert!(matches!(
+            service.decide(group(id).1),
+            Ok(Decision::Block(_))
+        ));
+        wait(|| service.state(id).unwrap().work.is_none());
+    }
+    assert_eq!(
+        service.finish_probe(token, healthy(A)),
+        Err(Error::StaleEvent)
+    );
+    assert_eq!(
+        service.command(4, version, Action::AllowDirect(B, group(B).0, 40)),
+        Err(Error::StaleVersion)
+    );
+    assert_eq!(service.state(B).unwrap().intent, Intent::Stopped);
+    assert_eq!(service.state(C).unwrap().recoveries, 1);
+    service
+        .finish_probe(service.begin_probe(C).unwrap(), healthy(C))
+        .unwrap();
+    assert_eq!(service.decide(group(C).1), Ok(group(C).2));
+    service
+        .finish_probe(service.begin_probe(A).unwrap(), healthy(A))
+        .unwrap();
+    assert_eq!(service.decide(process(CHROME)), Ok(group(A).2));
+    service.shutdown(LIMIT).unwrap();
+}

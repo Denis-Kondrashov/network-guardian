@@ -154,6 +154,7 @@ fn report(s: &mut TcpStream, inv: &Inventory) {
             inv.guarded.into(),
             inv.flows as u128,
             inv.owned.len() as u128,
+            inv.flow_until.unwrap_or(0).into(),
         ],
     );
     for r in &inv.owned {
@@ -168,11 +169,12 @@ fn report(s: &mut TcpStream, inv: &Inventory) {
     }
 }
 fn read_report(s: &mut TcpStream, w: Work) -> Inventory {
-    let [guard, flows, n] = recv(s);
+    let [guard, flows, n, until] = recv(s);
     assert!(n <= 5);
     let mut inv = Inventory {
         guarded: guard == 1,
         flows: flows.try_into().unwrap(),
+        flow_until: (until != 0).then(|| until.try_into().unwrap()),
         owner: Some((w.instance.session, w.instance.route)),
         serial: w.sequence,
         ..Inventory::default()
@@ -422,7 +424,7 @@ fn two_controller_processes_reconcile_a_surviving_worker() {
         report(&mut wire, &b.apply(w, 0).unwrap());
     }
     let mut creation = Vec::new();
-    let header = recv::<3>(&mut wire);
+    let header = recv::<4>(&mut wire);
     creation.extend(header);
     for _ in 0..header[2] {
         creation.extend(recv::<3>(&mut wire));
@@ -435,6 +437,7 @@ fn two_controller_processes_reconcile_a_surviving_worker() {
     let failed = work_from(recv(&mut wire), D);
     let mut debt = read_report(&mut wire, failed);
     assert_eq!(debt.flows, 1);
+    assert_eq!(debt.flow_until, Some(10));
     let grant = Lease {
         instance: instance(old[0], A, old[2]),
         group: GRANT,

@@ -193,6 +193,7 @@ struct Lineage {
     root: ProcessId,
     controlled: bool,
     app: App,
+    origin: Origin,
     // Only distinct ancestor applications matter for mandatory bindings.
     apps: Vec<App>,
     custom: Option<Arc<Names>>,
@@ -228,12 +229,22 @@ impl Processes {
         if id.pid == 0 || id.launch == 0 || id.generation == 0 {
             return Err(Error::InvalidProcess);
         }
+        let changed = self
+            .live
+            .get(&id)
+            .is_some_and(|p| p.app != app || p.origin != origin);
         let h = self.slot(id.pid)?;
-        if id.generation <= h.closed
-            || h.observed.is_some_and(|old| {
-                id.generation < old.generation || (id.generation == old.generation && id != old)
-            })
+        if id.generation <= h.closed || h.observed.is_some_and(|old| id.generation < old.generation)
         {
+            return Err(Error::Duplicate);
+        }
+        // Contradictory observations cannot identify this generation. Keep
+        // the live handle for exit, but never use it to authorize a flow.
+        if changed
+            || h.observed
+                .is_some_and(|old| old.generation == id.generation && id != old)
+        {
+            h.closed = id.generation;
             return Err(Error::Duplicate);
         }
         // New evidence disqualifies the old PID even if its exit has not arrived.
@@ -247,11 +258,13 @@ impl Processes {
                 root: id,
                 controlled: origin == Origin::Controlled,
                 app,
+                origin,
                 apps: vec![],
                 custom: None,
             },
         };
         lineage.app = app;
+        lineage.origin = origin;
         if let App::Custom(key) = app {
             Names::insert(&mut lineage.custom, key, key);
         } else if !lineage.apps.contains(&app) {
@@ -267,12 +280,12 @@ impl Processes {
             return Err(Error::InvalidProcess);
         }
         let h = self.slot(id.pid)?;
+        h.closed = h.closed.max(id.generation);
         if h.observed
             .is_some_and(|old| old.generation == id.generation && old.launch != id.launch)
         {
             return Err(Error::InvalidProcess);
         }
-        h.closed = h.closed.max(id.generation);
         if h.live != Some(id) {
             return Err(Error::InvalidProcess);
         }

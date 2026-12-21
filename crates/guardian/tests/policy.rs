@@ -445,3 +445,38 @@ fn unique_custom_names_fit_a_deep_chain_after_ancestor_exit_and_rule_changes() {
     issue(&mut c, guardian::runtime::Action::Replace(profile())).unwrap();
     assert_eq!(c.decide(process(parent)), Decision::Via(A, Path::Tree));
 }
+
+#[test]
+fn conflicting_identity_quarantines_only_the_disputed_generation() {
+    for case in 0..4 {
+        let mut c = ready_controller();
+        let other = ProcessId { launch: 900, ..GIT };
+        let conflict = match case {
+            0 => c.register(other, App::Chrome, Origin::Controlled),
+            1 => c.exit(other),
+            2 => c.register(GIT, App::Chrome, Origin::External),
+            _ => c.register(GIT, App::Git, Origin::Child(IDE)),
+        };
+        assert!(conflict.is_err());
+        assert_eq!(
+            c.decide(process(GIT)),
+            Decision::Block(Block::UnknownOwner),
+            "case {case}"
+        );
+        assert_eq!(
+            c.decide(process(other)),
+            Decision::Block(Block::UnknownOwner)
+        );
+        assert!(c.register(pid(300), App::Git, Origin::Child(GIT)).is_err());
+        assert_eq!(c.decide(process(IDE_GIT)), Decision::Via(A, Path::Tree));
+        c.exit(GIT).unwrap();
+        let fresh = ProcessId {
+            generation: 2,
+            ..GIT
+        };
+        c.register(fresh, App::Git, Origin::External).unwrap();
+        assert!(c.exit(other).is_err());
+        assert!(c.register(fresh, App::Git, Origin::External).is_err());
+        assert_eq!(c.decide(process(fresh)), Decision::Direct(Direct::Unbound));
+    }
+}

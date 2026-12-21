@@ -44,19 +44,47 @@ pub struct Inventory {
     pub unknown: bool,
     pub lease: Option<Lease>,
     pub flows: usize,
+    // Revocation stops new opens. Existing flows retain their original limit
+    // even if CloseDirect fails or a different controller takes over.
+    pub(crate) flow_until: Option<u64>,
     pub missing: Option<Operation>,
 }
 
 impl Inventory {
+    pub(crate) fn check_ownership(&self, route: RouteId) -> Result<(), Error> {
+        if self.unknown
+            || !self.owned.is_disjoint(&self.foreign)
+            || self.owned.iter().any(|r| r.instance.route != route)
+        {
+            return Err(Error::UnknownOwner);
+        }
+        Ok(())
+    }
+
     pub fn supports(&self, op: Operation) -> bool {
         self.missing != Some(op)
     }
 
+    pub(crate) fn check_grant_support(&self) -> Result<(), Error> {
+        if [Operation::Grant, Operation::Revoke, Operation::CloseDirect]
+            .into_iter()
+            .all(|op| self.supports(op))
+        {
+            Ok(())
+        } else {
+            Err(Error::Unsupported)
+        }
+    }
+
     /// Lease enforcement also works in the surviving adapter without a controller.
     pub fn expire(&mut self, now: u64) {
-        if self.lease.is_some_and(|l| now >= l.until) {
+        let expired = self.lease.is_some_and(|l| now >= l.until);
+        if expired {
             self.lease = None;
+        }
+        if expired || self.flow_until.is_some_and(|until| now >= until) {
             self.flows = 0;
+            self.flow_until = None;
         }
     }
 
@@ -65,7 +93,10 @@ impl Inventory {
         if self.lease != Some(permit) || !self.guarded || self.unknown {
             return Err(Error::InvalidGrant);
         }
+        self.check_ownership(permit.instance.route)?;
+        self.check_grant_support()?;
         self.flows = self.flows.checked_add(1).ok_or(Error::Exhausted)?;
+        self.flow_until = Some(permit.until);
         Ok(())
     }
 
@@ -77,8 +108,8 @@ impl Inventory {
         next: Instance,
         survivors: &[Resource],
     ) -> Result<(), Error> {
-        if self.unknown
-            || previous.route != next.route
+        self.check_ownership(previous.route)?;
+        if previous.route != next.route
             || previous.session == next.session
             || self.owner != Some((previous.session, previous.route))
             || next.generation != 1
@@ -98,6 +129,9 @@ impl Inventory {
                 return Err(Error::Observation);
             }
         }
+        if !rebound.is_disjoint(&self.foreign) || !rebound.is_disjoint(&self.owned) {
+            return Err(Error::UnknownOwner);
+        }
         // Other owned resources remain addressable for explicit compensation.
         self.owned.retain(|r| !survivors.contains(r));
         self.owned.extend(rebound);
@@ -116,21 +150,25 @@ impl Inventory {
             ..
         } = work;
         let owner = (instance.session, instance.route);
-        if self.owner.is_none() && operation == Operation::Inspect {
-            self.owner = Some(owner);
-        }
-        if self.owner != Some(owner) || work.sequence <= self.serial {
+        let claiming = self.owner.is_none() && operation == Operation::Inspect;
+        if (!claiming && self.owner != Some(owner)) || work.sequence <= self.serial {
             return Err(Error::StaleEvent);
         }
-        self.serial = work.sequence;
+        // Fence older effects even on failure, but never let a failed
+        // first inspection reserve an unclaimed adapter.
+        if !claiming {
+            self.serial = work.sequence;
+        }
         if u128::from(now) >= work.deadline {
             return Err(Error::Timeout);
         }
         if !self.supports(operation) {
             return Err(Error::Unsupported);
         }
-        if self.unknown {
-            return Err(Error::UnknownOwner);
+        self.check_ownership(instance.route)?;
+        if claiming {
+            self.owner = Some(owner);
+            self.serial = work.sequence;
         }
         match operation {
             Operation::Inspect => (),
@@ -146,7 +184,8 @@ impl Inventory {
                 self.owned.remove(&r);
             }
             Operation::Revoke => {
-                if self.lease != lease {
+                // Independent expiry may have won the race with Revoke.
+                if self.lease.is_some() && self.lease != lease {
                     return Err(Error::StaleEvent);
                 }
                 self.lease = None;
@@ -157,8 +196,10 @@ impl Inventory {
                 }
                 self.lease = None;
                 self.flows = 0;
+                self.flow_until = None;
             }
             Operation::Grant => {
+                self.check_grant_support()?;
                 let permit = lease.ok_or(Error::InvalidGrant)?;
                 if !self.guarded
                     || self.flows != 0

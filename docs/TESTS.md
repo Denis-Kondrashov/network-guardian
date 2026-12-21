@@ -1,6 +1,6 @@
-# Проверки этапов 1 и 1.1 · 16 декабря 2026 года
+# Проверки этапов 1 и 1.1 · 21 декабря 2026 года
 
-Текущий набор содержит 96 тестов. [Аудит этапа 1.1](AUDIT-STAGE-1.1.md) даёт фактические результаты по профилям. Ниже сохранены результаты и имена всех 57 тестов базы. Семь тестов process_isolation используют общий модуль common и выполняют работу отложенного автомата через LocalEngine::drain. Проверки прежних результатов сохранены.
+Текущий набор содержит 105 тестов. [При переносе](AUDIT-TRANSFER.md) сохранены 96 прежних и добавлены 9 регрессий. [Аудит этапа 1.1](AUDIT-STAGE-1.1.md) даёт фактические результаты по профилям. Ниже сохранены результаты и имена всех 57 тестов базы. Семь тестов process_isolation используют общий модуль common и выполняют работу отложенного автомата через LocalEngine::drain. Проверки прежних результатов сохранены.
 
 ## Исходная серия на review/stage-1
 
@@ -172,3 +172,19 @@ git status --short --branch
 | independence | `cooperative_cancel_reaps_noncooperative_child_by_handle`, `early_worker_exit_and_missing_executable_fail_readiness` | Дочерний процесс в ожидании accept, отмена, kill по Child, сбор статуса, две ошибки запуска |
 
 Неизменённые выборки включают 10 000 последовательностей длины 4, 64 серии по 512 событий с семенами 1–64, 1, 2, 3, 5, 10, 25, 50 и 100 маршрутов, 10 000 потомков и 2 000 повторов восстановления с 200 потерянными результатами. Новые 4 096 опытов подсчитаны отдельно. Ошибок с воспроизводимыми семенами в итоговом наборе нет. Состояние тестового адаптера, счётчик потоков и TCP наблюдаются отдельно от решения в памяти. Реальную защиту пакетов эти испытания не измеряют.
+
+## Регрессии после переноса · 21 декабря · проверено
+
+| ID | Цель и тест | Проверка |
+|---|---|---|
+| R1 | policy · `conflicting_identity_quarantines_only_the_disputed_generation` | Конфликт запуска, выхода, типа или родителя. Новое поколение, точный повтор, запоздалый выход. |
+| R2 | lifecycle · `grant_requires_cleanup_capabilities_at_execution_and_confirmation` | Потеря Revoke или CloseDirect перед эффектом или при подтверждении Grant. |
+| R3 | lifecycle · `revoked_flows_keep_their_deadline_even_after_takeover` | Ошибка CloseDirect, самостоятельное истечение старого потока в t=20, включая смену владельца. |
+| R4 | lifecycle · `independent_expiry_during_revoke_does_not_abort_cleanup` | Истечение между Inspect и Revoke с завершением очистки. |
+| R5 | lifecycle · `expired_first_inspection_cannot_claim_the_adapter` | Просроченный первый вызов и успешный запуск другого координатора. |
+| R6 | lifecycle · `takeover_rejects_ambiguous_survivors_before_rebinding_any_resource` | Пересечение с чужим ресурсом до и после переназначения, атомарный отказ. |
+| R7 | lifecycle · `lost_takeover_inspection_preserves_verified_survivors_on_retry` | Потеря первого ответа, поздняя доставка, повтор Inspect и Verify без Stop, свежая проба. |
+| R8 | lifecycle · `interrupted_stop_cannot_reuse_a_failed_engine_on_reconnect` | Авария движка, неудачный Stop, повторный Connect, замена и отказ от старого события. |
+| R9 | independence · `service_cannot_reuse_evidence_from_detached_adapters` | Замена адаптеров, отзыв Direct B, требование новой пробы A и обслуживание созревшего таймера C. |
+
+Итог по целям — 3 lib, 4 cli, 7 contracts, 11 independence, 22 lifecycle, 17 policy, 7 process_isolation, 32 runtime, 2 scale. Внутренние роли двух контроллеров и работника не прибавляют имён. Проверки в одном потоке относятся к запуску тестов через libtest. Внутри конкурентных сценариев по-прежнему работают отдельные потоки и процессы.

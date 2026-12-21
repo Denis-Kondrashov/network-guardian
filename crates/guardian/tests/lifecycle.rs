@@ -450,3 +450,164 @@ fn known_guard_failure_revokes_a_temporary_permit() {
     issue(&mut c, Action::Connect(A)).unwrap();
     finish(&mut c, &mut inv);
 }
+
+fn prepare_grant() -> (Coordinator, Inventory) {
+    let (mut c, mut inv) = setup_pair();
+    finish(&mut c, &mut inv);
+    issue(&mut c, Action::AllowDirect(A, Group::Tree(CHROME), 20)).unwrap();
+    until(&mut c, &mut inv, Operation::Grant);
+    (c, inv)
+}
+
+#[test]
+fn grant_requires_cleanup_capabilities_at_execution_and_confirmation() {
+    for op in [Operation::Revoke, Operation::CloseDirect] {
+        for after_effect in [false, true] {
+            let (mut c, mut inv) = prepare_grant();
+            let w = next(&c);
+            let report = if after_effect {
+                let mut report = inv.apply(w, 0).unwrap();
+                report.missing = Some(op);
+                Ok(report)
+            } else {
+                inv.missing = Some(op);
+                inv.apply(w, 0)
+            };
+            assert_eq!(c.complete(w, report), Err(Error::Unsupported));
+            if !after_effect {
+                assert!(inv.lease.is_none());
+            }
+            assert!(c.state(A).unwrap().debt);
+            blocked(&c);
+            inv.missing = None;
+            c.revoke(A).unwrap();
+            drain(&mut c, &mut inv);
+            assert!(inv.lease.is_none());
+        }
+    }
+}
+
+#[test]
+fn revoked_flows_keep_their_deadline_even_after_takeover() {
+    for transfer in [false, true] {
+        let (mut c, mut inv) = prepare_grant();
+        drain(&mut c, &mut inv);
+        let permit = c.state(A).unwrap().permit.unwrap();
+        inv.open(permit, 1).unwrap();
+        c.revoke(A).unwrap();
+        until(&mut c, &mut inv, Operation::CloseDirect);
+        assert_eq!(
+            c.complete(next(&c), Err(Error::Executor)),
+            Err(Error::Executor)
+        );
+        if transfer {
+            let (new, _) = setup_pair();
+            inv.takeover(permit.instance, next(&new).instance, &[])
+                .unwrap();
+        }
+        assert_eq!(inv.open(permit, 19), Err(Error::InvalidGrant));
+        assert_eq!(inv.flows, 1);
+        inv.expire(20);
+        assert_eq!(inv.flows, 0);
+        blocked(&c);
+    }
+}
+
+#[test]
+fn independent_expiry_during_revoke_does_not_abort_cleanup() {
+    let (mut c, mut inv) = prepare_grant();
+    drain(&mut c, &mut inv);
+    inv.open(c.state(A).unwrap().permit.unwrap(), 19).unwrap();
+    c.advance(19).unwrap();
+    c.revoke(A).unwrap();
+    until(&mut c, &mut inv, Operation::Revoke);
+    inv.expire(20);
+    c.advance(20).unwrap();
+    drain(&mut c, &mut inv);
+    assert!(!c.state(A).unwrap().debt);
+    assert_eq!(inv.flows, 0);
+    blocked(&c);
+}
+
+#[test]
+fn expired_first_inspection_cannot_claim_the_adapter() {
+    let (old, mut inv) = setup_pair();
+    let w = next(&old);
+    assert_eq!(inv.apply(w, OP_TIMEOUT_SECS).unwrap_err(), Error::Timeout);
+    let (mut fresh, _) = setup_pair();
+    finish(&mut fresh, &mut inv);
+}
+
+#[test]
+fn takeover_rejects_ambiguous_survivors_before_rebinding_any_resource() {
+    let (mut old, mut inv) = setup_pair();
+    finish(&mut old, &mut inv);
+    let previous = old.state(A).unwrap().instance;
+    let (fresh, _) = setup_pair();
+    let new = next(&fresh).instance;
+    let survivors: Vec<_> = inv.owned.iter().copied().collect();
+    for conflict in [
+        survivors[0],
+        Resource {
+            instance: new,
+            kind: survivors[0].kind,
+        },
+    ] {
+        let original = inv.owned.clone();
+        inv.foreign.insert(conflict);
+        assert_eq!(
+            inv.takeover(previous, new, &survivors),
+            Err(Error::UnknownOwner)
+        );
+        assert_eq!(inv.owned, original);
+        inv.foreign.remove(&conflict);
+    }
+    inv.takeover(previous, new, &survivors).unwrap();
+}
+
+#[test]
+fn lost_takeover_inspection_preserves_verified_survivors_on_retry() {
+    let (mut old, mut inv) = setup_pair();
+    finish(&mut old, &mut inv);
+    let mut fresh = Coordinator::deferred(profile()).unwrap();
+    register_apps(&mut fresh).unwrap();
+    fresh.recover(A).unwrap();
+    let w = next(&fresh);
+    let survivors: Vec<_> = inv.owned.iter().copied().collect();
+    inv.takeover(old.state(A).unwrap().instance, w.instance, &survivors)
+        .unwrap();
+    let late = inv.apply(w, 0);
+    let original = inv.owned.clone();
+    fresh.advance(OP_TIMEOUT_SECS).unwrap();
+    retry_due(&mut fresh, A).unwrap();
+    assert_eq!(fresh.complete(w, late), Err(Error::StaleEvent));
+    for expected in [Operation::Inspect, Operation::Verify] {
+        let work = next(&fresh);
+        assert_eq!(work.operation, expected);
+        assert!(matches!(fresh.decide(process(CHROME)), Decision::Block(_)));
+        fresh.complete(work, inv.apply(work, fresh.now())).unwrap();
+    }
+    assert_eq!(inv.owned, original);
+    confirm(&mut fresh, A).unwrap();
+    assert_eq!(fresh.decide(process(CHROME)), Decision::Via(A, Path::Tree));
+}
+
+#[test]
+fn interrupted_stop_cannot_reuse_a_failed_engine_on_reconnect() {
+    let (mut c, mut inv) = setup_pair();
+    finish(&mut c, &mut inv);
+    let engine = c.state(A).unwrap().instance;
+    c.resource_lost(engine, Fault::Engine).unwrap();
+    c.revoke(A).unwrap();
+    until(&mut c, &mut inv, Operation::Stop);
+    let w = next(&c);
+    assert_eq!(c.complete(w, Err(Error::Executor)), Err(Error::Executor));
+    issue(&mut c, Action::Connect(A)).unwrap();
+    finish(&mut c, &mut inv);
+    assert!(!inv.owned.contains(&w.target.unwrap()));
+    assert_eq!(c.state(A).unwrap().resources.starts, 2);
+    assert_eq!(
+        c.resource_lost(engine, Fault::Engine),
+        Err(Error::StaleEvent)
+    );
+}

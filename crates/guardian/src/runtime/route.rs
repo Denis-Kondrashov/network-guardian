@@ -405,7 +405,6 @@ impl State {
         self.recovery = Recovery::Idle;
         self.backoff = 0;
         self.last_fault = None;
-        self.replace_engine = false;
         self.adopted = false;
         self.bump()?;
         self.requested = grant.map(|(group, until)| Lease {
@@ -443,7 +442,13 @@ impl State {
         }
         self.recovery = Recovery::Running;
         self.transport = Transport::Starting;
-        if self.engine.is_none() || self.replace_engine || self.tun.is_none() || self.dns.is_none()
+        // No creation is dispatched until takeover's first Inspect succeeds.
+        // Retry that read under the same resource identity, with a new serial.
+        if (!self.adopted || self.instance.generation == 0)
+            && (self.engine.is_none()
+                || self.replace_engine
+                || self.tun.is_none()
+                || self.dns.is_none())
         {
             self.bump()?;
             self.protection = Protection::Unknown;
@@ -508,7 +513,6 @@ impl State {
     pub(super) fn failed(&mut self, error: Error, now: u64) {
         self.work = None;
         self.requested = None;
-        self.adopted = false;
         self.debt = true;
         self.error = Some(error);
         self.invalidate();
@@ -545,14 +549,7 @@ impl State {
         if !inv.matches(w) {
             return Err(Error::Observation);
         }
-        if inv.unknown
-            || inv
-                .owned
-                .iter()
-                .any(|r| r.instance.route != self.instance.route || inv.foreign.contains(r))
-        {
-            return Err(Error::UnknownOwner);
-        }
+        inv.check_ownership(self.instance.route)?;
         match w.operation {
             Operation::Inspect => {
                 if self.adopted {
@@ -592,6 +589,7 @@ impl State {
                 self.resources.direct_closures = self.resources.direct_closures.saturating_add(1);
             }
             Operation::Grant => {
+                inv.check_grant_support()?;
                 let lease = self.requested.take().ok_or(Error::InvalidGrant)?;
                 if inv.lease != Some(lease)
                     || now >= lease.until
@@ -673,9 +671,7 @@ impl State {
             if now >= lease.until {
                 return Err(Error::InvalidGrant);
             }
-            if !inv.supports(Operation::Revoke) || !inv.supports(Operation::CloseDirect) {
-                return Err(Error::Unsupported);
-            }
+            inv.check_grant_support()?;
             return self.issue(Operation::Grant, None, Some(lease), now);
         }
         if !inv.supports(Operation::Stop) || !inv.supports(Operation::Release) {
