@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+exec python3 -E -s -B "$(dirname -- "$0")/main.py" "$@"
