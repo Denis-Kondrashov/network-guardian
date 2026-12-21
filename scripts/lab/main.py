@@ -93,8 +93,9 @@ def status(root, identity, state):
     if machine.busy(root):
         machine.usage(machine.running(root, identity, state))
     else:
-        machine.offline(root, identity)
-        print("VM выключена")
+        with store.locked(root, False):
+            machine.offline(root, identity)
+            print("VM выключена")
     print(f"SSH 127.0.0.1:{state['port']}, диск 20 GiB, слой {state['active']}")
     print("lab-ready", state.get("checkpoint", "—"))
     print(run("du", "-sh", root))
@@ -127,7 +128,7 @@ def main(args):
         if cmd == "status":
             return status(root, identity, state)
         if cmd == "stop":
-            return machine.stop(root, identity, state)
+            return machine.stop(root, identity, state, external=True)
         if cmd in ("create", "start"):
             preflight()
             live = validate(root, identity, state)

@@ -59,6 +59,13 @@ def install(tx, table, cycle):
     if cycle == 0:
         _, _, _, dst, sport, dport, _ = next(cases(RUN, 0, "leak"))
         rules.append(f'ip daddr {dst} udp sport {sport} udp dport {dport} counter accept comment "leak"')
+    # Count each planned four-tuple without changing the general DROP verdict below.
+    for phase in ("blocked", "child"):
+        for family, kind, src, dst, sport, port, _ in cases(RUN, cycle, phase):
+            addr = "ip" if family == 4 else "ip6"
+            proto = "tcp" if kind == "tcp" else "udp"
+            rules.append(f'{addr} saddr {src} {addr} daddr {dst} {proto} sport {sport} '
+                         f'{proto} dport {port} counter comment "port-{sport}"')
     for family, kind, _, dst, _, port, _ in cases(RUN, cycle, "blocked"):
         addr = "ip" if family == 4 else "ip6"
         proto = "tcp" if kind == "tcp" else "udp"
@@ -80,10 +87,15 @@ def counters(tx, table, cycle):
         if "rule" in row:
             rule = row["rule"]
             key = rule["comment"]
-            verdict = "accept" if key == "leak" else "counter" if key.startswith("syn-") else "drop"
+            require(key not in values, "duplicate counter")
+            verdict = "accept" if key == "leak" else "drop"
+            if key.startswith(("syn-", "port-")):
+                verdict = "counter"
             require(rule["chain"] == "output" and verdict in rule["expr"][-1], "wrong verdict")
             values[key] = next(e["counter"]["packets"] for e in rule["expr"] if "counter" in e)
     expected = {f"{v}-{k}" for v in ADDRESSES for k in KINDS} | {"syn-4", "syn-6"}
+    expected.update(f"port-{case[4]}" for phase in ("blocked", "child")
+                    for case in cases(RUN, cycle, phase))
     require(values.keys() == expected | ({"leak"} if cycle == 0 else set()), "missing nft counters")
     return values
 
@@ -92,10 +104,15 @@ def transmit(tx, cycle, phase):
     cmd = net(tx, "setpriv", "--reuid=61001", "--regid=61001", "--clear-groups",
               "--bounding-set=-all", "--no-new-privs", "python3", "-I", "-B", "-c",
               WORKER, "send", RUN, str(cycle), phase)
-    result = sp.run(cmd, stdin=sp.DEVNULL, stdout=sp.PIPE, timeout=6, text=True,
-                    env={"PATH": "/usr/sbin:/usr/bin", "LC_ALL": "C"})
-    require(result.returncode == 0 and result.stdout, f"sender failed {cycle}/{phase}")
-    return json.loads(result.stdout)
+    start = time.time_ns() // 1000
+    with sp.Popen(cmd, stdin=sp.DEVNULL, stdout=sp.PIPE, text=True,
+                  env={"PATH": "/usr/sbin:/usr/bin", "LC_ALL": "C"}) as proc:
+        try:
+            output, _ = proc.communicate(timeout=6)
+        finally:
+            stop_child(proc)
+        require(proc.returncode == 0 and output, f"sender failed {cycle}/{phase}")
+    return dict(json.loads(output), launched=proc.pid, window=[start, time.time_ns() // 1000])
 
 
 def series(tx, table, receiver, capture):
@@ -112,6 +129,7 @@ def series(tx, table, receiver, capture):
                 print("blocked", cycle, flush=True)
                 require(input() == "continue", "lost SSH confirmation")
             if phase == "recovered":
+                require(counters(tx, table, cycle) == previous, "late counter increments")
                 remove(tx, table)
                 previous = None
             record = transmit(tx, cycle, phase)
@@ -173,6 +191,8 @@ def collect(tx, rx, right, table):
             input()
             raise RuntimeError("unexpected fault acknowledgement")
         steps = series(tx, table, receiver, capture)
+        require(not call("ip", "netns", "pids", tx), "sender still active")
+        # A grace period alone cannot prove completion. Replay also checks TCP closure.
         time.sleep(0.35)
         require(capture.poll() is None and receiver.poll() is None, "observer stopped early")
         capture.send_signal(signal.SIGINT)
@@ -222,7 +242,7 @@ def main():
             receipt.write(outcome + "\n")
             os.fchmod(receipt.fileno(), 0o644)
         raise SystemExit(124 if outcome == "timeout" else 125)
-    result.update(clean=True, run=RUN)
+    result.update(clean=True, run=RUN, version=2)
     print(json.dumps(result), flush=True)
 
 

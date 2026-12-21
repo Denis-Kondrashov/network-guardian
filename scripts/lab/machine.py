@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 
-from storage import GIB, RESERVE, layer, private_dir, require, run, space
+from storage import GIB, RESERVE, file_id, layer, locked, private_dir, require, run, space
 from capture import Capture
 
 QEMU = "qemu-system-x86_64"
@@ -91,6 +91,22 @@ def qmp_call(stream, command):
             return response["return"]
 
 
+def verify_descriptors(proc, root, disk, state):
+    # A reused pathname is not proof of the still-open image or lifetime lock.
+    active = file_id(disk)
+    require(active == state.get("file_id", active), "Подменён активный слой")
+    needed = {tuple(active), tuple(file_id(root / "runtime/live.lock"))}
+    for fd in (proc / "fd").iterdir():
+        try:
+            info = fd.stat()
+        except FileNotFoundError:
+            continue
+        needed.discard((info.st_dev, info.st_ino))
+        if not needed:
+            return
+    raise RuntimeError("QEMU не держит ожидаемые диск и блокировку")
+
+
 def query(root, identity, state, poweroff=False):
     with socket.socket(socket.AF_UNIX) as sock:
         sock.settimeout(4)
@@ -105,10 +121,12 @@ def query(root, identity, state, poweroff=False):
             require(qmp_call(stream, "query-uuid")["UUID"] == identity
                     and qmp_call(stream, "query-name")["name"] == "ng-lab"
                     and qmp_call(stream, "query-kvm")["enabled"], "Неверная VM или нет KVM")
-            disk = str(layer(root, state["active"]))
+            disk = layer(root, state["active"])
             blocks = qmp_call(stream, "query-block")
-            require(any(b.get("inserted", {}).get("file") == disk for b in blocks),
-                    "QMP не подтвердил диск")
+            writable = [b["inserted"]["file"] for b in blocks
+                        if b.get("inserted", {}).get("ro") is False]
+            require(writable == [str(disk)], "QMP не подтвердил рабочий диск")
+            verify_descriptors(proc, root, disk, state)
             status = qmp_call(stream, "query-status")["status"]
             if poweroff:
                 qmp_call(stream, "system_powerdown")
@@ -183,7 +201,11 @@ def supervise(directory, identity, fd, profile, *args):
         poll.register(vm.stdout, selectors.EVENT_READ)
         if sink:
             poll.register(sink.fd, selectors.EVENT_READ)
-        console.write_bytes(b"")
+        log_error = None
+        try:
+            console.write_bytes(b"")
+        except OSError as exc:
+            log_error = exc
         next_check = 0
         while True:
             events = {key.fd for key, _ in poll.select(1 if sink else 2)}
@@ -193,31 +215,48 @@ def supervise(directory, identity, fd, profile, *args):
                 chunk = os.read(vm.stdout.fileno(), 65536)
                 if not chunk:
                     break
-                if console.stat().st_size >= 2 * 1024**2:
-                    console.replace(console.with_suffix(".old"))
-                with console.open("ab") as log:
-                    log.write(chunk)
+                if not log_error:
+                    try:
+                        if console.stat().st_size >= 2 * 1024**2:
+                            console.replace(console.with_suffix(".old"))
+                        with console.open("ab") as log:
+                            log.write(chunk)
+                    except OSError as exc:
+                        # Continue draining both pipes during emergency shutdown.
+                        log_error = exc
             if time.monotonic() >= next_check:
                 next_check = time.monotonic() + 2
-                if (sink and sink.error) or shutil.disk_usage(root).free < RESERVE + GIB // 2:
+                if log_error or (sink and sink.error) or shutil.disk_usage(root).free < RESERVE + GIB // 2:
                     report = os.fstat(sys.stdout.fileno()).st_size < 65536
                     if report:
-                        print("Лимит записи или мало места, запрос ACPI", flush=True)
+                        with contextlib.suppress(OSError):
+                            print("Ошибка журнала, лимит записи или мало места, запрос ACPI", flush=True)
                     try:
                         query(root, identity, state, poweroff=True)
                     except (OSError, RuntimeError, ValueError) as error:
                         if report:
-                            print(f"Не удалось запросить ACPI: {error}", flush=True)
+                            with contextlib.suppress(OSError):
+                                print(f"Не удалось запросить ACPI: {error}", flush=True)
                     next_check = time.monotonic() + 60
+        require(log_error is None, f"Ошибка журнала консоли: {log_error}")
         require(vm.wait() == 0, "QEMU завершился с ошибкой")
 
 
-def stop(root, identity, state):
-    if not busy(root):
-        offline(root, identity)
-        print("VM выключена")
-        return
-    pid, status = query(root, identity, state, poweroff=True)
+def stop(root, identity, state, *, external=False):
+    # A signal may interrupt launch after Popen but before QMP is listening.
+    for _ in range(100):
+        if not busy(root):
+            with locked(root, False) if external else contextlib.nullcontext():
+                offline(root, identity)
+                print("VM выключена")
+            return
+        try:
+            pid, status = query(root, identity, state, poweroff=True)
+            break
+        except (FileNotFoundError, ConnectionRefusedError):
+            time.sleep(0.2)
+    else:
+        raise RuntimeError("Нет подтверждённого QMP для остановки")
     for _ in range(240):
         if not busy(root) and not Path(f"/proc/{pid}").exists():
             offline(root, identity)

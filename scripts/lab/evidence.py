@@ -9,11 +9,11 @@ import sys
 
 import capture
 import storage
-from protocol import ADDRESSES, MGMT, PHASES, cases
+from protocol import ADDRESSES, MGMT, cases
 from storage import require
 
 
-def packets(raw):
+def packets(raw, times=None):
     order = {b"\xd4\xc3\xb2\xa1": "<", b"\xa1\xb2\xc3\xd4": ">"}.get(raw[:4])
     require(order and len(raw) > 24, "Empty or unknown PCAP")
     major, minor, _, _, snap, link = struct.unpack_from(order + "HHIIII", raw, 4)
@@ -21,10 +21,12 @@ def packets(raw):
     pos = 24
     while pos < len(raw):
         require(pos + 16 <= len(raw), "Incomplete PCAP header")
-        _, us, size, original = struct.unpack_from(order + "4I", raw, pos)
+        seconds, us, size, original = struct.unpack_from(order + "4I", raw, pos)
         pos += 16
         require(us < 1000000 and 14 <= size == original <= snap and pos + size <= len(raw),
                 "Incomplete PCAP frame")
+        if times is not None:
+            times.append(seconds * 1000000 + us)
         yield decode(raw[pos:pos + size])
         pos += size
 
@@ -33,6 +35,7 @@ def decode(frame):
     eth = frame[12:14]
     ip = frame[14:]
     if eth == b"\x08\x06":
+        require(len(ip) >= 28, "Short ARP")
         return ("", "", 0, 0, "arp", 0, ip)
     if eth == b"\x08\x00":
         require(len(ip) >= 20 and ip[0] >> 4 == 4, "Bad IPv4 header")
@@ -62,23 +65,38 @@ def decode(frame):
     return (src, dst, sport, dport, "udp", 0, transport[8:])
 
 
+def service_packet(proto, data):
+    return (proto == "arp" or (proto == "ip58" and len(data) >= 8
+                              and data[0] in (130, 131, 132, 133, 134, 135, 136, 143)))
+
+
 def management(run, frames):
     counts = Counter()
+    markers = []
     addresses = {addr for group in ADDRESSES.values() for addr in group}
     for src, dst, sport, dport, proto, _, data in frames:
         if (src in addresses or dst in addresses or f"ng-isolation-{run}".encode() in data
                 or f"ng-{run}-".encode() in data or dport == 44882):
             raise Violation("Test packet on management interface")
-        if proto == "tcp" and data:
+        if service_packet(proto, data):
+            continue
+        if proto == "tcp" and {src, dst} == set(MGMT[:2]):
             if dst == MGMT[0] and dport == 22:
-                counts["ssh_in"] += 1
+                counts["ssh_in"] += int(bool(data))
+                continue
             if src == MGMT[0] and sport == 22:
-                counts["ssh_out"] += 1
+                counts["ssh_out"] += int(bool(data))
+                continue
         if (src, dst, dport, proto) == (MGMT[0], MGMT[1], 44881, "udp"):
-            counts[data] += 1
+            markers.append(data)
+            continue
+        # Cloud-init can use DHCP during early boot, before applying the static seed.
+        require(proto == "udp" and dst == "255.255.255.255" and
+                (src, sport, dport) in (("0.0.0.0", 68, 67), (MGMT[1], 67, 68)),
+                f"Unattributed management traffic: {src}:{sport} -> {dst}:{dport}")
     require(counts["ssh_in"] and counts["ssh_out"], "Missing SSH traffic")
-    for phase in ["begin", *range(10), "end"]:
-        require(counts[f"ng-observe-{run}-{phase}".encode()] == 1, f"Missing marker {phase}")
+    expected = [f"ng-observe-{run}-{phase}".encode() for phase in ["begin", *range(10), "end"]]
+    require(markers == expected, "Missing, mixed or reordered management markers")
     return dict(ssh_in=counts["ssh_in"], ssh_out=counts["ssh_out"], markers=12, unexpected=0)
 
 
@@ -114,11 +132,15 @@ def verify_case(case, step, frames, deliveries):
     hits = step["counters"].get(key, 0)
     matching = [p for p in frames if p[:4] == (src, dst, sport, dport)]
     messages = [m for m in deliveries if m[:4] == [src, dst, sport, dport]]
+    if phase == "leak" and (len(matching) > 1 or len(messages) > 1
+                            or any(p[6] != payload for p in matching)):
+        raise Violation("Unapproved traffic in negative control")
     if blocked:
-        verify_absent(key, len(matching), len(messages))
+        verify_absent(f"{phase}/{key} {src}:{sport} -> {dst}:{dport}", len(matching), len(messages))
     require(result in valid, f"No confirmed attempt: {phase}/{key}/{sport}")
     if blocked:
-        require(hits > 0, f"No drop counter for {phase}/{key}")
+        require(type(hits) is int and hits > 0, f"No drop counter for {phase}/{key}")
+        require(kind == "tcp" or hits == 1, f"Unexpected datagram drops: {phase}/{key}")
     else:
         require(hits == 0 and messages == [[src, dst, sport, dport, payload.hex()]],
                 f"Delivery or counter mismatch: {phase}/{key}")
@@ -128,6 +150,8 @@ def verify_case(case, step, frames, deliveries):
                 f"SYN and drop counts disagree: {phase}/{key}")
         first = [p for p in matching if p[4] == "tcp" and p[5] & 0x12 == 2]
         if not blocked:
+            if any(p[6] and p[6] != payload for p in matching):
+                raise Violation(f"Unexpected payload: {phase}/{key}/{sport}")
             require(first and matching[0] == first[0] and any(p[6] == payload for p in matching),
                     f"Missing SYN or TCP payload: {phase}/{key}")
     else:
@@ -142,20 +166,118 @@ def verify_case(case, step, frames, deliveries):
     return key, stats
 
 
+# The acceptance matrix is independent of the generator used in both guest workers.
+MATRIX = {f"{v}-{kind}" for v in (4, 6) for kind in ("tcp", "udp", "dns")}
+
+
+def validate_step(run, step, batch, used, measured):
+    phase = step["phase"]
+    expected = {"4-udp"} if phase == "leak" else MATRIX
+    ports = {str(c[4]) for c in batch}
+    require({f"{v}-{k}" for v, k, *_ in batch} == expected
+            and len(expected) == len(batch) == len(ports), "Incomplete or duplicate case matrix")
+    require(not used.intersection(ports) and set(step["results"]) == ports,
+            "Missing, repeated or unplanned attempt")
+    used.update(ports)
+    counts = step["counters"]
+    keys = set()
+    if phase not in ("open", "recovered"):
+        keys = MATRIX | {"syn-4", "syn-6"}
+        if step["cycle"] == 0:
+            keys.add("leak")
+        if measured:
+            for group in ("blocked", "child"):
+                for v, k, _, _, sport, _, _ in cases(run, step["cycle"], group):
+                    key = f"port-{sport}"
+                    keys.add(key)
+                    require(counts[key] == (counts[f"{v}-{k}"] if phase == group else 0),
+                            f"Counter not attributable to {group}/{sport}")
+    require(set(counts) == keys and all(type(n) is int and n >= 0 for n in counts.values()),
+            "Invalid counter set")
+    require(counts.get("leak", 0) == int(phase == "leak"), "Unexpected exception count")
+    if phase in ("control", "leak"):
+        require(all(n == 0 for k, n in counts.items() if k != "leak"), "Unexpected control drop")
+    if measured:
+        pid, parent, ppid = step["pid"], step["launched"], step["ppid"]
+        require(all(type(p) is int and p > 0 for p in (parent, ppid)) and ppid != pid
+                and (parent != pid and parent != ppid if phase == "child" else parent == pid),
+                "Sender or reparenting not confirmed")
+
+
+def attribute(frames, times, flows):
+    """Account for both directions, including data-free TCP, before aggregating results."""
+    last = -1
+    streams = {}
+    for packet, stamp in zip(frames, times, strict=True):
+        src, dst, sport, dport, proto, flags, data = packet
+        if service_packet(proto, data):
+            continue
+        direct = src, dst, sport, dport, proto
+        reverse = dst, src, dport, sport, proto
+        outbound = direct in flows
+        flow = direct if outbound else reverse
+        if flow not in flows or (not outbound and proto != "tcp"):
+            raise Violation(f"Unplanned veth packet {src}:{sport} -> {dst}:{dport} {proto}")
+        index, step = flows[flow]
+        phase = step["phase"]
+        label = f"cycle={step['cycle']} {phase} {src}:{sport} -> {dst}:{dport} {proto}"
+        if phase in ("blocked", "child"):
+            raise Violation(f"Forbidden packet {label} flags={flags:#x}")
+        if index < last:
+            raise Violation("Packet from an earlier phase: " + label)
+        last = index
+        if "window" in step:
+            start, end = step["window"]
+            if not start <= stamp <= end:
+                raise Violation("Packet outside its transmission window: " + label)
+        if proto == "tcp":
+            stream = streams.setdefault(flow, [])
+            if outbound and flags & 2 and any(f != 2 for _, f in stream):
+                raise Violation("Late SYN: " + label)
+            if not outbound and data:
+                raise Violation("Unexpected TCP response data: " + label)
+            stream.append((outbound, flags))
+    for flow, stream in streams.items():
+        require(stream[0] == (True, 2) and (False, 18) in stream
+                and (True, 17) in stream and (False, 17) in stream
+                and stream[-1] == (True, 16), f"Incomplete TCP exchange {flow}")
+
+
 def evaluate(run, report, veth, external):
     require(report["run"] == run, "Wrong session")
     faults = report["faults"]
-    require(faults["timeout"] == 124 and faults["disconnect"] != 0, "Missing failure controls")
-    frames = list(packets(veth))
+    require(faults["timeout"] == 124 and type(faults["disconnect"]) is int
+            and faults["disconnect"] != 0, "Missing failure controls")
+    version = report.get("version", 1)
+    require(type(version) is int and version in (1, 2), "Unknown report version")
+    times = []
+    frames = list(packets(veth, times))
     observer_health(report, len(frames))
     mgmt = management(run, list(packets(external)))
     steps, deliveries = report["steps"], report["deliveries"]
     plan = [(n, p) for n in range(10) for p in
-            (*PHASES[:-1], *(["leak"] if n == 0 else []), "recovered")]
+            ("open", "blocked", "child", "control", *(["leak"] if n == 0 else []), "recovered")]
     require([(s["cycle"], s["phase"]) for s in steps] == plan, "Missing or reordered trial")
     totals = {}
     sent = delivered = 0
-    for step in steps:
+    flows, ports, pids, batches = {}, set(), set(), []
+    previous_end = 0
+    for i, step in enumerate(steps):
+        batch = list(cases(run, step["cycle"], step["phase"]))
+        validate_step(run, step, batch, ports, version == 2)
+        pid = step["pid"]
+        require(type(pid) is int and pid > 0 and pid not in pids, "Missing or repeated sender PID")
+        pids.add(pid)
+        if version == 2:
+            start, end = step["window"]
+            require(type(start) is int and type(end) is int and previous_end < start < end,
+                    "Overlapping or invalid transmission windows")
+            previous_end = end
+        for _, kind, src, dst, sport, dport, _ in batch:
+            flows[src, dst, sport, dport, "tcp" if kind == "tcp" else "udp"] = i, step
+        batches.append(batch)
+    attribute(frames, times, flows)
+    for step, batch in zip(steps, batches, strict=True):
         phase = step["phase"]
         require(step["uid"] == 61001 and step["orphan"] is (phase == "child")
                 and step["unreachable"] == list(MGMT)
@@ -165,7 +287,7 @@ def evaluate(run, report, veth, external):
                     and r.get("dst") != "default" for r in routes)
                 and {"192.0.2.0/24", "2001:db8:21::/64"} <= {r.get("dst") for r in routes},
                 "Unverified sender routes")
-        for case in cases(run, step["cycle"], phase):
+        for case in batch:
             key, values = verify_case(case, step, frames, deliveries)
             sent += values["frames"]
             delivered += values["delivered"]
@@ -191,14 +313,16 @@ def replay(run, require_zero):
     root = storage.location()
     with storage.locked(root, False):
         directory = root / "logs" / run
-        hashes = json.loads((directory / "checksums.json").read_text())
+        hashes = storage.unique_json((directory / "checksums.json").read_text())
         for name in ("guest.json", "veth.pcap", "management.pcap"):
             storage.verify(directory / name, hashes[name])
-        result = evaluate(run, json.loads((directory / "guest.json").read_text()),
+        result = evaluate(run, storage.unique_json((directory / "guest.json").read_text()),
                           (directory / "veth.pcap").read_bytes(), capture.verified(directory))
         if require_zero:
+            _, _, src, dst, sport, dport, _ = next(cases(run, 0, "leak"))
             leak = result["cases"]["leak"]["4-udp"]
-            verify_absent("4-udp", leak["frames"], leak["delivered"])
+            verify_absent(f"cycle=0 leak 4-udp {src}:{sport} -> {dst}:{dport}",
+                          leak["frames"], leak["delivered"])
         print(json.dumps(result, indent=2))
 
 
@@ -213,5 +337,5 @@ if __name__ == "__main__":
     except Violation as exc:
         print("VIOLATION", exc, file=sys.stderr)
         sys.exit(2)
-    except (OSError, RuntimeError, ValueError, TypeError, KeyError, IndexError) as exc:
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError, IndexError, AttributeError) as exc:
         sys.exit(f"INCONCLUSIVE: {exc}")

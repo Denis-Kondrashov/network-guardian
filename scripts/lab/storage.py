@@ -27,6 +27,15 @@ def require(ok, message):
         raise RuntimeError(message)
 
 
+def unique_json(text):
+    def object_from_pairs(pairs):
+        result = dict(pairs)
+        require(len(result) == len(pairs), "Duplicate JSON key")
+        return result
+
+    return json.loads(text, object_pairs_hook=object_from_pairs)
+
+
 def run(*cmd, timeout=30, **kwargs):
     result = subprocess.run(cmd, timeout=timeout, check=True, text=True,
                             stdout=subprocess.PIPE, **kwargs)
@@ -38,21 +47,38 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def file_id(path, kind=stat.S_ISREG):
+    info = path.lstat()
+    require(kind(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1
+            and path.resolve() == path and info.st_dev == path.parent.stat().st_dev,
+            f"Unexpected object: {path.name}")
+    return [info.st_dev, info.st_ino]
+
+
+def unlink_owned(path, expected, kind=stat.S_ISREG):
+    require(file_id(path, kind) == expected, f"Replaced object: {path.name}")
+    path.unlink()
+
+
 def atomic(path, data):
     tmp = tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False)
+    pending = Path(tmp.name)
+    created = file_id(pending)
     try:
         with tmp:
             tmp.write(data + "\n")
             tmp.flush()
             os.fsync(tmp.fileno())
         os.replace(tmp.name, path)
+        pending = None
         fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
             os.fsync(fd)
         finally:
             os.close(fd)
     finally:
-        Path(tmp.name).unlink(missing_ok=True)
+        if pending is not None and pending.exists():
+            unlink_owned(pending, created)
 
 
 def space(path, expected):
@@ -94,11 +120,12 @@ def locked(root, create, *, control=False):
     private_dir(root)
     fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            # Status and ACPI only read atomic records and authenticate the live peer.
-            if not control or create:
+        # Live controls use the authenticated QMP peer. Acquire the ordinary
+        # lock separately before reporting "off" so an in-flight start cannot race it.
+        if not control or create:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
                 raise RuntimeError("Другая команда лаборатории ещё работает") from exc
         if not marker.exists():
             require(create and not any(root.iterdir()), "Каталог не пуст или не принадлежит ng-lab")
@@ -111,7 +138,12 @@ def locked(root, create, *, control=False):
             private_dir(root / name)
         # No links into user files, even when a partial setup is resumed.
         for entry in root.rglob("*"):
-            meta = entry.lstat()
+            try:
+                meta = entry.lstat()
+            except FileNotFoundError:
+                if control:  # Atomic publication or log rotation during a live command.
+                    continue
+                raise
             require(meta.st_uid == os.getuid() and meta.st_dev == root.stat().st_dev
                     and (stat.S_ISDIR(meta.st_mode)
                          or (stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1)),
@@ -205,7 +237,15 @@ def overlay(root, backing, fmt):
     directory = root / "disks"
     space(directory, GIB)
     path = directory / f"work-{uuid.uuid4().hex}.qcow2"
-    run("qemu-img", "create", "-q", "-f", "qcow2", "-F", fmt, "-b", backing,
-        path, str(DISK))
-    check_layer(path, backing, fmt)
+    path.touch(mode=0o600, exist_ok=False)
+    created = file_id(path)
+    try:
+        run("qemu-img", "create", "-q", "-f", "qcow2", "-F", fmt, "-b", backing,
+            path, str(DISK))
+        require(file_id(path) == created, "Подменён новый слой")
+        check_layer(path, backing, fmt)
+    except BaseException:
+        if path.exists():
+            unlink_owned(path, created)
+        raise
     return path

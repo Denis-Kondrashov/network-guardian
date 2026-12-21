@@ -27,6 +27,7 @@ def sender(run, cycle, phase):
             time.sleep(0.001)
         orphan = True
     signal.alarm(5)
+    ppid = os.getppid()
     status = Path("/proc/self/status").read_text()
     caps = [int(s.split()[1], 16) for s in status.splitlines() if s.startswith("Cap")]
     check(os.getuid() == os.geteuid() == 61001 and os.getgid() == 61001
@@ -82,7 +83,7 @@ def sender(run, cycle, phase):
             else:
                 raise RuntimeError("management route reachable")
     print(json.dumps(dict(results=results, uid=os.getuid(), orphan=orphan, links=links,
-                          routes=routes, unreachable=unreachable, pid=os.getpid())), flush=True)
+                          routes=routes, unreachable=unreachable, pid=os.getpid(), ppid=ppid)), flush=True)
 
 
 def receive(run):

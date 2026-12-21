@@ -31,12 +31,15 @@ def recover(root, identity, normal):
     machine.offline(root, identity)
     session = session_state(root, normal)
     path = layer(root, session["active"])
-    stat = path.stat()
-    require([stat.st_dev, stat.st_ino] == session["file_id"], "Подменён временный слой")
+    require(storage.file_id(path) == session["file_id"], "Подменён временный слой")
     storage.check_layer(path, layer(root, normal["active"]), "qcow2")
     # Detach first. A crash here can leave an unused file, never a dangling active disk.
-    (root / "runtime/observation.json").unlink()
-    path.unlink()
+    record = root / "runtime/observation.json"
+    if "seed_id" in session:
+        seed = root / "logs" / session["run"] / "seed.img"
+        storage.unlink_owned(seed, session["seed_id"])
+    record.unlink()
+    storage.unlink_owned(path, session["file_id"])
     print("Временный слой снят", session["active"], flush=True)
 
 
@@ -57,8 +60,9 @@ def restricted_seed(directory):
         atomic(here / "meta", json.dumps({"instance-id": "obs-" + directory.name,
                                           "local-hostname": "ng-lab"}))
         atomic(here / "net", json.dumps(network))
-        storage.run("cloud-localds", "-N", here / "net", directory / "seed.img",
+        storage.run("cloud-localds", "-N", here / "net", here / "seed.img",
                     here / "user", here / "meta")
+        (here / "seed.img").rename(directory / "seed.img")
 
 
 def execute(root, identity, normal):
@@ -68,38 +72,60 @@ def execute(root, identity, normal):
     name = uuid.uuid4().hex
     directory = root / "logs" / name
     directory.mkdir(mode=0o700)
-    restricted_seed(directory)
     parent = layer(root, normal["active"])
     before = digest(parent)
     port = machine.choose_port(normal["port"])
-    disk = storage.overlay(root, parent, "qcow2")
-    info = disk.stat()
-    record = dict(run=name, id=identity, active=disk.name, port=port, parent=parent.name,
-                  file_id=[info.st_dev, info.st_ino])
-    session = {**normal, **record}
+    seed = directory / "seed.img"
+    journal = root / "runtime/observation.json"
+    require(not journal.exists(), "Не завершён предыдущий опыт")
     print("Опыт", name, "артефакты", directory, flush=True)
     signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGALRM)
     old = {sig: signal.signal(sig, interrupt) for sig in signals}
+    disk = seed_id = None
+    launched = False
     try:
-        atomic(root / "runtime/observation.json", json.dumps(record))
+        # Defer termination until the cleanup path knows which inodes we created.
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, signals)
         try:
-            signal.alarm(capture.SECONDS - 5)
-            machine.launch(root, identity, session, observation=True)
-            guest.ready(root, identity, session, restricted=True)
-            machine.running(root, identity, session)
-            report = experiment(root, identity, session, directory)
+            restricted_seed(directory)
+            seed_id = storage.file_id(seed)
+            disk = storage.overlay(root, parent, "qcow2")
+            disk_id = storage.file_id(disk)
+            record = dict(run=name, id=identity, active=disk.name, port=port, parent=parent.name,
+                          file_id=disk_id, seed_id=seed_id)
+            session = {**normal, **record}
+            atomic(journal, json.dumps(record))
         finally:
-            signal.alarm(0)
-            for sig in signals:
-                signal.signal(sig, signal.SIG_IGN)
-            machine.stop(root, identity, session)
-            recover(root, identity, normal)
-            (directory / "seed.img").unlink()
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        signal.alarm(capture.SECONDS - 5)
+        launched = True
+        machine.launch(root, identity, session, observation=True)
+        guest.ready(root, identity, session, restricted=True)
+        machine.running(root, identity, session)
+        report = experiment(root, identity, session, directory)
+    finally:
+        signal.alarm(0)
+        for sig in signals:
+            signal.signal(sig, signal.SIG_IGN)
+        try:
+            if launched:
+                machine.stop(root, identity, session)
+            if journal.exists():
+                # replace() can succeed even when the following directory fsync fails.
+                require(json.loads(journal.read_text()) == record, "Изменилось описание опыта")
+                recover(root, identity, normal)
+            elif not launched:
+                if disk is not None:
+                    storage.unlink_owned(disk, disk_id)
+                if seed_id is not None:
+                    storage.unlink_owned(seed, seed_id)
+            else:
+                raise RuntimeError("Утрачено описание запущенного опыта")
             storage.verify(parent, before)
             storage.verify(layer(root, normal["checkpoint"]), normal["checkpoint_sha"])
-    finally:
-        for sig, handler in old.items():
-            signal.signal(sig, handler)
+        finally:
+            for sig, handler in old.items():
+                signal.signal(sig, handler)
     import evidence
     frames = capture.verified(directory)
     summary = evidence.evaluate(name, report, (directory / "veth.pcap").read_bytes(), frames)
@@ -179,7 +205,7 @@ ip -o link""", timeout=10)
                 except subprocess.TimeoutExpired:
                     ssh.terminate()
                     ssh.wait(5)
-    return json.loads(output)
+    return storage.unique_json(output)
 
 
 def experiment(root, identity, session, directory):

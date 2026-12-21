@@ -1,8 +1,9 @@
 """Bounded PCAP sink for QEMU filter-dump, isolated from the disk image."""
 import os
+import stat
 import time
 
-from storage import atomic, digest, require
+from storage import atomic, digest, file_id, require, unlink_owned
 
 LIMIT = 16 * 1024**2
 SECONDS = 210
@@ -20,10 +21,13 @@ class Capture:
         self.output = self.path.open("xb")
         try:
             os.mkfifo(self.fifo, 0o600)
+            self.created = file_id(self.fifo, stat.S_ISFIFO)
             # Keep a writer open until QEMU has exited, even before it opens its side.
             self.fd = os.open(self.fifo, os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW)
         except BaseException:
             self.output.close()
+            if hasattr(self, "created"):
+                unlink_owned(self.fifo, self.created, stat.S_ISFIFO)
             raise
         return self
 
@@ -53,8 +57,10 @@ class Capture:
             os.fsync(self.output.fileno())
         finally:
             os.close(self.fd)
-            self.fifo.unlink()
-            self.output.close()
+            try:
+                unlink_owned(self.fifo, self.created, stat.S_ISFIFO)
+            finally:
+                self.output.close()
         if self.error:
             atomic(self.directory / "capture.error", self.error)
         elif kind is None:
