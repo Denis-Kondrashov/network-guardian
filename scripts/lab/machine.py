@@ -1,4 +1,5 @@
 """KVM lifecycle. Only the identified QMP peer may receive a power button event."""
+import contextlib
 import fcntl
 import json
 import os
@@ -12,6 +13,7 @@ import sys
 import time
 
 from storage import GIB, RESERVE, layer, private_dir, require, run, space
+from capture import Capture
 
 QEMU = "qemu-system-x86_64"
 
@@ -121,24 +123,41 @@ def running(root, identity, state):
     return pid
 
 
-def launch(root, identity, state):
+def network(port, fifo=None):
+    forward = f"hostfwd=tcp:127.0.0.1:{port}-:22"
+    if fifo is None:
+        return ["-nic", "user,model=virtio-net-pci," + forward]
+    help_text = run(QEMU, "-help")
+    dump = run(QEMU, "-object", "filter-dump,help")
+    require("restrict=on|off" in help_text and "hostfwd=" in help_text
+            and all(x in dump for x in ("file=", "maxlen=", "netdev=")),
+            "Нет обязательных параметров ограниченного профиля QEMU")
+    return ["-netdev", "user,id=management,restrict=on,ipv6=off," + forward,
+            "-device", "virtio-net-pci,netdev=management,mac=52:54:00:12:34:56",
+            "-object", f"filter-dump,id=monitor,netdev=management,file={fifo},maxlen=65535"]
+
+
+def launch(root, identity, state, *, observation=False):
     offline(root, identity)
     space(root, 3 * GIB)
     work = layer(root, state["active"])
+    seed = root / "cloud-init/seed.img"
+    if observation:
+        seed = root / "logs" / state["run"] / "seed.img"
     args = [QEMU, "-nodefaults", "-name", "ng-lab", "-uuid", identity, "-machine", "accel=kvm",
             "-cpu", "host", "-smp", "2", "-m", "2048", "-display", "none",
             "-monitor", "none", "-serial", "stdio", "-pidfile", str(pid_file(root)),
             "-qmp", f"unix:{qmp_path(identity)},server=on,wait=off",
             "-drive", f"file={work},if=virtio,format=qcow2",
-            "-drive", f"file={root}/cloud-init/seed.img,if=virtio,format=raw,readonly=on",
-            "-nic", f"user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:{state['port']}-:22"]
+            "-drive", f"file={seed},if=virtio,format=raw,readonly=on",
+            *network(state["port"], qmp_path(identity).with_name(state["run"]) if observation else None)]
     with (root / "runtime/live.lock").open("a") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         fd = handle.fileno()
         args.extend(["-add-fd", f"fd={fd},set=1"])
         with (root / "logs/supervisor.log").open("w") as log:
             subprocess.Popen([sys.executable, "-E", "-s", "-B", __file__, str(root),
-                              identity, str(fd), *args],
+                              identity, str(fd), "observation" if observation else "state", *args],
                              pass_fds=(fd,), start_new_session=True, stdin=subprocess.DEVNULL,
                              stdout=log, stderr=log)
     for _ in range(100):
@@ -152,17 +171,25 @@ def launch(root, identity, state):
     raise RuntimeError("Истёк срок запуска QEMU")
 
 
-def supervise(directory, identity, fd, *args):
+def supervise(directory, identity, fd, profile, *args):
     root = Path(directory)
-    state = json.loads((root / "runtime/state.json").read_text())
+    state = json.loads((root / "runtime" / (profile + ".json")).read_text())
+    capture = contextlib.nullcontext()
+    if profile == "observation":
+        capture = Capture(root / "logs" / state["run"], qmp_path(identity).with_name(state["run"]))
     console = root / "logs/console.log"
-    with subprocess.Popen(args, pass_fds=(int(fd),), stdout=subprocess.PIPE,
-                          stderr=subprocess.STDOUT) as vm, selectors.DefaultSelector() as poll:
+    with capture as sink, subprocess.Popen(args, pass_fds=(int(fd),), stdout=subprocess.PIPE,
+                                          stderr=subprocess.STDOUT) as vm, selectors.DefaultSelector() as poll:
         poll.register(vm.stdout, selectors.EVENT_READ)
+        if sink:
+            poll.register(sink.fd, selectors.EVENT_READ)
         console.write_bytes(b"")
         next_check = 0
         while True:
-            if poll.select(2):
+            events = {key.fd for key, _ in poll.select(1 if sink else 2)}
+            if sink:
+                sink.drain()
+            if vm.stdout.fileno() in events:
                 chunk = os.read(vm.stdout.fileno(), 65536)
                 if not chunk:
                     break
@@ -172,16 +199,17 @@ def supervise(directory, identity, fd, *args):
                     log.write(chunk)
             if time.monotonic() >= next_check:
                 next_check = time.monotonic() + 2
-                if shutil.disk_usage(root).free < RESERVE + GIB // 2:
+                if (sink and sink.error) or shutil.disk_usage(root).free < RESERVE + GIB // 2:
                     report = os.fstat(sys.stdout.fileno()).st_size < 65536
                     if report:
-                        print("Мало места, запрос штатного выключения", flush=True)
+                        print("Лимит записи или мало места, запрос ACPI", flush=True)
                     try:
                         query(root, identity, state, poweroff=True)
                     except (OSError, RuntimeError, ValueError) as error:
                         if report:
                             print(f"Не удалось запросить ACPI: {error}", flush=True)
                     next_check = time.monotonic() + 60
+        require(vm.wait() == 0, "QEMU завершился с ошибкой")
 
 
 def stop(root, identity, state):

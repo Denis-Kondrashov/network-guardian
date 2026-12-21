@@ -39,11 +39,20 @@ def digest(path):
 
 
 def atomic(path, data):
-    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False) as f:
-        f.write(data + "\n")
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(f.name, path)
+    tmp = tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False)
+    try:
+        with tmp:
+            tmp.write(data + "\n")
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp.name, path)
+        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
 
 
 def space(path, expected):
@@ -77,7 +86,7 @@ def location():
 
 
 @contextlib.contextmanager
-def locked(root, create):
+def locked(root, create, *, control=False):
     marker = root / ".ng-lab"
     if not root.exists():
         require(create, "Сначала выполните create")
@@ -88,7 +97,9 @@ def locked(root, create):
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
-            raise RuntimeError("Другая команда лаборатории ещё работает") from exc
+            # Status and ACPI only read atomic records and authenticate the live peer.
+            if not control or create:
+                raise RuntimeError("Другая команда лаборатории ещё работает") from exc
         if not marker.exists():
             require(create and not any(root.iterdir()), "Каталог не пуст или не принадлежит ng-lab")
             atomic(marker, str(uuid.uuid4()))

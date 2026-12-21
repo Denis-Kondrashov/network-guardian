@@ -6,8 +6,10 @@ import shutil
 import subprocess
 import sys
 
+import evidence
 import guest
 import machine
+import observe
 import storage as store
 from storage import GIB, require, run, space
 
@@ -103,13 +105,25 @@ def main(args):
     require(os.getuid() != 0, "Запускайте без sudo")
     root = store.location()
     cmd = args.command
-    with store.locked(root, cmd == "create") as identity:
+    with store.locked(root, cmd == "create", control=cmd in ("stop", "status")) as identity:
         record = root / "runtime/state.json"
         if cmd == "create" and not record.exists():
             return create(root, identity)
         state = json.loads(record.read_text())
         require(state["id"] == identity and 1024 <= state["port"] <= 65535,
                 "Состояние не соответствует VM")
+        session = root / "runtime/observation.json"
+        if session.exists():
+            if cmd in ("status", "stop"):
+                state = observe.session_state(root, state)
+                print("Профиль наблюдения 2.1A")
+            else:
+                observe.recover(root, identity, state)
+        if cmd == "observe-test":
+            machine.offline(root, identity)
+            preflight()
+            validate(root, identity, state)
+            return observe.execute(root, identity, state)
         if cmd == "status":
             return status(root, identity, state)
         if cmd == "stop":
@@ -153,12 +167,15 @@ def main(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(prog="lab", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("create", "start", "status", "stop", "deploy", "test", "snapshot"):
+    for name in ("create", "start", "status", "stop", "deploy", "test", "snapshot", "observe-test"):
         commands.add_parser(name)
     commands.add_parser("restore").add_argument("--confirm", required=True, choices=["lab-ready"])
     commands.add_parser("ssh").add_argument("remote", nargs=argparse.REMAINDER)
     try:
         sys.exit(main(parser.parse_args()))
+    except evidence.Violation as error:
+        print("VIOLATION", error, file=sys.stderr)
+        sys.exit(2)
     except subprocess.CalledProcessError as error:
         print(f"{error.cmd[0]}: код {error.returncode}", error.stdout or "", error.stderr or "",
               file=sys.stderr)

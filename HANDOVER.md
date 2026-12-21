@@ -1,6 +1,6 @@
 # Network Guardian · передача проекта и продолжение разработки
 
-**21 декабря 2026 года · Ubuntu · этап 2.0 · лаборатория**. База передачи от 19 декабря — `feature/adapter-lifecycle`, `ad653686ad3f35a56e3fb08f2386fb291afb3eca`.
+**21 декабря 2026 года · Ubuntu · 2.1A · наблюдение в лаборатории**. База передачи от 19 декабря — `feature/adapter-lifecycle`, `ad653686ad3f35a56e3fb08f2386fb291afb3eca`.
 
 > **СИМУЛЯЦИЯ · Сетевая защита ОС не активирована**
 >
@@ -8,7 +8,9 @@
 >
 > В [повторном аудите](docs/AUDIT-TRANSFER.md) проверены все 20 прежних замечаний и исправлены ещё девять ошибок модели. Прошли 105 тестов, 770 дополнительных TCP-испытаний и 40 расстановок с зависанием. Этапы 1 и 1.1 вошли в main.
 >
-> **Этап 2.0** выполнен в `feature/linux-lab`. [Инструкция и приёмка VM](docs/LAB.md). Проверены запуск, SSH, доставка, demo, штатное выключение и откат к lab-ready. Перед работой проверьте `scripts/lab/lab status`. Диск, ключи и контрольная точка локальны. Этап 2.1 и системная защита требуют отдельного задания.
+> **Этап 2.0** выполнен в `feature/linux-lab`. [Инструкция и приёмка VM](docs/LAB.md). Проверены запуск, SSH, доставка, demo, штатное выключение и откат к lab-ready. Перед работой проверьте `scripts/lab/lab status`. Диск, ключи и контрольная точка локальны. Системная защита требует отдельного задания.
+>
+> **2.1A** — локальная `feature/lab-observation` от `b00025e`, без push и слияния. С выключенной VM запустите `scripts/lab/lab observe-test`. См. [ограниченное управление, захваты и повторный анализ](docs/LAB.md) и [результаты](docs/TESTS.md). Это измерение внутри заранее выделенной сети. Обязательная классификация произвольного запуска и защита приложений остаются открытыми. К 2.1B переходить по отдельной задаче.
 
 [1. Продукт](#purpose) · [2. Архитектура](#architecture) · [3. Решения](#decisions) · [4. Готовность](#state) · [5. Аудиты](#audits) · [6. Инварианты](#safety) · [7. Проверки](#tests) · [8. Git](#git) · [9. Перенос](#env) · [10. План](#roadmap) · [11. Новому агенту](#agent) · [12. Файлы](#index) · [13. Открытые вопросы](#unknowns)
 
@@ -372,7 +374,7 @@ work/
 
 ### 9.2. Проверяемый офлайн-перенос
 
-Команды для чистого рабочего дерева после включения HANDOVER.md в Git. В bundle попадут четыре ветки с их историей. Незакоммиченные изменения, неотслеживаемые файлы, stash и пользовательскую конфигурацию эти команды не сохраняют.
+Команды для чистого рабочего дерева после включения HANDOVER.md в Git. В bundle попадут пять локальных веток с их историей. Незакоммиченные изменения, неотслеживаемые файлы, stash и пользовательскую конфигурацию эти команды не сохраняют.
 
 На исходной машине из корня проекта выполнить блок в Bash. Проверить состав и записать фактические вершины. При наличии локальных правок сначала сохранить их отдельно.
 
@@ -388,9 +390,9 @@ work/
   grep -E '^[0-9a-f]{64}  all_researches/' HANDOVER.md | (cd .. && sha256sum -c -)
   kit=$(mktemp -d /tmp/guardian-transfer.XXXXXXXX)
   printf 'Папка переноса %s\n' "$kit"
-  git bundle create "$kit/network-guardian.bundle" refs/heads/main refs/heads/review/stage-1 refs/heads/feature/adapter-lifecycle refs/heads/feature/linux-lab
+  git bundle create "$kit/network-guardian.bundle" refs/heads/main refs/heads/review/stage-1 refs/heads/feature/adapter-lifecycle refs/heads/feature/linux-lab refs/heads/feature/lab-observation
   git bundle verify "$kit/network-guardian.bundle"
-  git show-ref --verify refs/heads/main refs/heads/review/stage-1 refs/heads/feature/adapter-lifecycle refs/heads/feature/linux-lab | sort > "$kit/heads.txt"
+  git show-ref --verify refs/heads/main refs/heads/review/stage-1 refs/heads/feature/adapter-lifecycle refs/heads/feature/linux-lab refs/heads/feature/lab-observation | sort > "$kit/heads.txt"
   mkdir "$kit/all_researches"
   set -- ../all_researches/*.md
   test "$#" -eq 11
@@ -414,12 +416,13 @@ work/
   test ! -e all_researches
   (cd kit && sha256sum -c SHA256SUMS)
   git bundle list-heads kit/network-guardian.bundle
-  git clone --origin transfer --branch feature/linux-lab kit/network-guardian.bundle network-guardian
+  git clone --origin transfer --branch feature/lab-observation kit/network-guardian.bundle network-guardian
   mkdir all_researches
   cp -- kit/all_researches/*.md all_researches/
   cd network-guardian
   git branch --no-track main transfer/main
   git branch --no-track feature/adapter-lifecycle transfer/feature/adapter-lifecycle
+  git branch --no-track feature/linux-lab transfer/feature/linux-lab
   git branch --no-track review/stage-1 transfer/review/stage-1
   git fsck --full
   git show-ref --branches | sort | diff -u ../kit/heads.txt -
@@ -433,7 +436,7 @@ work/
 )
 ```
 
-Все четыре вершины должны совпасть с сохранённым списком. Рабочее дерево должно быть чистым. Имя transfer указывает на локальный bundle. При расхождении истории не выполнять reset или автоматическое слияние. В клоне GitHub этот документ уже доступен через Git, отдельно доставить только исследования.
+Все пять вершин должны совпасть с сохранённым списком. Рабочее дерево должно быть чистым. Имя transfer указывает на локальный bundle. При расхождении истории не выполнять reset или автоматическое слияние. До публикации 2.1A на GitHub актуальная редакция есть только локально. Исследования переносятся отдельно.
 
 **Историческая проверка 19 декабря.** До включения HANDOVER.md в Git он переносился отдельно от 44 файлов дерева ad65368. Ранее оба блока были проверены для того среза на исходной машине. На втором компьютере подтверждены исходные вершины, дерево и контрольные суммы 11 исследований. Внешние исходники, дубликаты и PDF для сборки не нужны.
 
@@ -483,9 +486,9 @@ cargo run --release --locked --offline --example shapes -- unique 2000
 
 **Общий критерий строгого режима** — ноль пакетов защищаемой нагрузки вне разрешённого пути и ноль обращений с неверного выхода в серии. Одновременно должны работать назначенный путь в норме и разрешённая обычная сеть соседней программы. Служебный транспорт до первого узла, необходимую инфраструктуру и прямые контрольные программы определить заранее. Наблюдать независимо на границе гостевой сети до внешнего VPN хоста и на контролируемом приёмнике с собственной DNS-зоной. Внешний IP, видимый только после VPN хоста, может скрыть ошибку гостя.
 
-### Этап 2.0 и подготовка к 2.1
+### Лаборатория 2.0 и наблюдение 2.1A
 
-Лаборатория ng-lab проверена на KVM. На новом компьютере создать её заново по [LAB.md](docs/LAB.md). Локальную папку ng_lab, SSH, seed и журналы не переносить в Git или bundle. Проверка симулятора в госте подтверждает доставку и исполнение. До первых испытаний Kill Switch выделить независимые управление и наблюдение, проверить отсутствие обхода через управление и влияние внешнего VPN хоста.
+Лаборатория ng-lab проверена на KVM. На новом компьютере создать её заново по [LAB.md](docs/LAB.md). Локальную папку ng_lab, SSH, seed и журналы не переносить в Git или bundle. Проверка симулятора в госте подтверждает доставку и исполнение. В 2.1A выделены управление и наблюдение для закрытой пары veth. Перед испытаниями Kill Switch с реальным выходом отдельно проверить отсутствие обхода через управление и влияние внешнего VPN хоста.
 
 1. База переноса и изменения 1.1 проверены 21 декабря. Перед дальнейшими изменениями повторить локальную проверку на актуальной ревизии, сохранить все регрессии [повторного аудита](docs/AUDIT-TRANSFER.md).
 2. Подготовить **план** эксперимента. Зафиксировать тестовый пакет, способы запуска, разрешённый и запрещённый трафик, контрольную программу без правил, точки наблюдения, изоляцию от рабочей машины, snapshot и возврат стенда. Начать с проверки первого пакета при обходе ярлыка. Избегать большого GUI до ответа на этот вопрос.
@@ -558,7 +561,7 @@ cargo run --release --locked --offline --example shapes -- unique 2000
 | [FIRST-RUN.ru.md](FIRST-RUN.ru.md) | История первоначального архива, установка и создание с нуля. Для нового клона использовать § 9. | Git |
 | [START-CODEX.ru.md](START-CODEX.ru.md) | Исходное ТЗ, критерии, ограничения и этапы 1–7. Требования к продукту сохраняются. Команды первичной инициализации уже выполнены. | Git |
 | [docs/STATUS.md](docs/STATUS.md) | Текущий статус лаборатории и границы проверок. | Git |
-| [docs/LAB.md](docs/LAB.md), [scripts/lab/](scripts/lab/) | Команды, ограничения и приёмка Ubuntu VM 2.0. | Git |
+| [docs/LAB.md](docs/LAB.md), [scripts/lab/](scripts/lab/) | Команды, ограничения и приёмка Ubuntu VM 2.0 и 2.1A. | Git |
 | [docs/decisions-0.2.ru.md](docs/decisions-0.2.ru.md) | Уточнения с приоритетом над 0.1, независимость, systemd и коммерческая поставка. | Git |
 | [docs/Network-Guardian-Architecture-Ubuntu-v0.1.ru.md](docs/Network-Guardian-Architecture-Ubuntu-v0.1.ru.md) | Концепция, кандидаты Linux, Docker, GUI, каскад, 14 групп испытаний, сопоставление внешних работ и ссылки на первоисточники. | Git |
 | [docs/STAGE1.md](docs/STAGE1.md) | Историческая модель `review/stage-1`. Синхронные интерфейсы заменены. | Git |

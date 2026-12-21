@@ -141,7 +141,7 @@ df -B1 --output=source,size,avail /
     print(result, flush=True)
 
 
-def ready(root, identity, state):
+def ready(root, identity, state, *, restricted=False):
     deadline = time.monotonic() + 240
     while time.monotonic() < deadline:
         require(busy(root), "QEMU завершился при загрузке")
@@ -175,6 +175,9 @@ sudo -n sshd -T | grep -Fx 'kbdinteractiveauthentication no'
 sudo -n sshd -T | grep -Fx 'permitrootlogin no'
 """), flush=True)
     space(root, 2 * GIB)
+    install = 'echo "Нет обязательных пакетов: $missing" >&2; exit 1' if restricted else """
+    sudo -n env DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=2 update --error-on=any
+    sudo -n env DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends install $missing"""
     print(remote(root, state, f"""set -euo pipefail
 missing=""
 for pkg in {PACKAGES}; do
@@ -183,8 +186,7 @@ for pkg in {PACKAGES}; do
     fi
 done
 if test -n "$missing"; then
-    sudo -n env DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=2 update --error-on=any
-    sudo -n env DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends install $missing
+    {install}
 else
     echo "Packages already present"
 fi
@@ -194,7 +196,7 @@ for pkg in {PACKAGES}; do
 done
 dpkg-query -s bind9-dnsutils | grep -w '^Provides:.*dnsutils'
 command -v dig
-""", timeout=720), flush=True)
+""", timeout=30 if restricted else 720), flush=True)
     print(f"SSH 127.0.0.1:{state['port']} и cloud-init готовы")
 
 
