@@ -4,7 +4,7 @@
 
 Локальная модель правил и восстановления маршрутов на Rust для Ubuntu. Демо работает с синтетическими данными. Процессные тесты запускают собственные экземпляры `ng-sim` и передают данные только по TCP на `127.0.0.1` со случайными портами. Работающий VPN и настройки ОС остаются без изменений.
 
-Проверенная база — `main`. Начните с [передачи проекта](HANDOVER.md#agent) и [статуса](docs/STATUS.md). В локальной ветке `feature/linux-app-enforcement` проверен [запрет новых IP-сокетов при запуске двух лабораторных ELF](docs/AUDIT-STAGE-2.1B.md). [Запуск](docs/LAB.md#enforcement).
+Проверенная база — `main`. Начните с [передачи проекта](HANDOVER.md#agent) и [статуса](docs/STATUS.md). В локальной ветке `feature/linux-app-enforcement` проверен [запрет новых IP-сокетов при запуске двух лабораторных ELF](docs/AUDIT-STAGE-2.1B.md). [Запуск](docs/LAB.md#enforcement). [Независимая приёмка](docs/AUDIT-STAGE-2.1B-REVIEW.md) выполнена в локальной ветке `review/linux-app-enforcement`. [План 2.1C](docs/STAGE-2.1C-PLAN.md) и [контракт Failover](docs/FAILOVER-DESIGN.md) подготовлены без реализации.
 
 - [Воспроизведение на втором компьютере](docs/AUDIT-PORTABILITY-2.1A.1.md) и [поиск локального окружения](docs/LAB.md#local-env)
 
