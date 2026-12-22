@@ -65,7 +65,7 @@ def restricted_seed(directory):
         (here / "seed.img").rename(directory / "seed.img")
 
 
-def execute(root, identity, normal):
+def execute(root, identity, normal, suite=None):
     require(normal.get("host_key_hash") and normal.get("checkpoint")
             and normal.get("prepared") == normal["active"], "Сначала проверьте обычный start/stop")
     space(root, 3 * GIB)
@@ -102,7 +102,8 @@ def execute(root, identity, normal):
         machine.launch(root, identity, session, observation=True)
         guest.ready(root, identity, session, restricted=True)
         machine.running(root, identity, session)
-        report = experiment(root, identity, session, directory)
+        run_trial = suite.experiment if suite else experiment
+        report = run_trial(root, identity, session, directory)
     finally:
         signal.alarm(0)
         for sig in signals:
@@ -128,6 +129,8 @@ def execute(root, identity, normal):
                 signal.signal(sig, handler)
     import evidence
     frames = capture.verified(directory)
+    if suite:
+        return suite.finish(directory, report, frames)
     summary = evidence.evaluate(name, report, (directory / "veth.pcap").read_bytes(), frames)
     hashes = {path: digest(directory / path)
               for path in ("guest.json", "veth.pcap", "management.pcap")}
@@ -146,19 +149,21 @@ print("{tag}")'""", timeout=8)
     require(response == tag, "SSH не подтвердил маркер")
 
 
-def controller(run, identity, fault=None):
+def controller(run, identity, fault=None, *, extra="", receiver=""):
+    """Bundle the shared guest harness. Guest sources are never executed here."""
     folder = Path(__file__).parent
     protocol = (folder / "protocol.py").read_text()
-    worker = protocol + "\n" + (folder / "worker.py").read_text()
+    worker = protocol + "\n" + receiver + (folder / "worker.py").read_text()
     return (f"RUN={run!r}\nIDENTITY={identity!r}\nWORKER={worker!r}\nFAULT={fault!r}\n"
-            + protocol + "\n" + (folder / "experiment.py").read_text())
+            + protocol + "\n" + (folder / "experiment.py").read_text() + "\n"
+            + (extra or "main()"))
 
 
-def trial(root, identity, session, fault=None):
+def trial(root, identity, session, fault=None, *, bundle=controller, cycles=10):
     machine.running(root, identity, session)
     guest.identify(root, identity, session)
     run = uuid.uuid4().hex if fault else session["run"]
-    code = controller(run, identity, fault)
+    code = bundle(run, identity, fault)
     cmd = [*guest.client(root, session), "-T", "ng-lab",
            "sudo -n timeout -k 8 145 python3 -I -B -u -c 'import json; exec(json.loads(input()))'"]
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as ssh:
@@ -184,13 +189,13 @@ ip -o link""", timeout=10)
                         "Не подтверждена уборка после отказа")
                 print(f"{fault}: код {status}, уборка подтверждена", flush=True)
                 return status
-            for cycle in range(10):
+            for cycle in range(cycles):
                 require(select.select([ssh.stdout], [], [], 30)[0], "Тайм-аут подтверждения блока")
                 line = ssh.stdout.readline()
                 require(line.strip() == f"blocked {cycle}", f"Нет подтверждения блока {cycle}")
                 pid = machine.running(root, identity, session)
                 marker(root, session, str(cycle))
-                print(f"Цикл {cycle + 1}/10, блок подтверждён, SSH и QMP PID {pid} доступны",
+                print(f"Цикл {cycle + 1}/{cycles}, блок подтверждён, SSH и QMP PID {pid} доступны",
                       flush=True)
                 ssh.stdin.write("continue\n")
                 ssh.stdin.flush()
@@ -208,7 +213,7 @@ ip -o link""", timeout=10)
     return storage.unique_json(output)
 
 
-def experiment(root, identity, session, directory):
+def check_network(root, session):
     print(guest.remote(root, session, """set -euo pipefail
 for tool in ip nft tcpdump setpriv python3 timeout; do command -v "$tool"; done
 ip -4 -o addr show scope global | grep -F '10.0.2.15/24'
@@ -216,6 +221,10 @@ test -z "$(ip -4 route show default)"
 test -z "$(ip -6 route show default)"
 ip -4 route get 10.0.2.2
 """))
+
+
+def experiment(root, identity, session, directory):
+    check_network(root, session)
     marker(root, session, "begin")
     faults = {kind: trial(root, identity, session, kind) for kind in ("timeout", "disconnect")}
     report = trial(root, identity, session)

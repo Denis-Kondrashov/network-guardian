@@ -87,16 +87,21 @@ def sender(run, cycle, phase):
 
 
 def receive(run):
+    endpoints = [(family, address, kind, port)
+                 for family, addresses in ADDRESSES.items() for address in addresses[1:]
+                 for kind, port in ports(run).items()]
+    listen(endpoints)
+
+
+def listen(endpoints):
     listeners = {}
-    for family, addresses in ADDRESSES.items():
-        for address in addresses[1:]:
-            for kind, port in ports(run).items():
-                sock = socket.socket(socket.AF_INET if family == 4 else socket.AF_INET6,
-                                     socket.SOCK_STREAM if kind == "tcp" else socket.SOCK_DGRAM)
-                sock.bind((address, port))
-                if kind == "tcp":
-                    sock.listen()
-                listeners[sock] = (address, kind, port)
+    for family, address, kind, port in endpoints:
+        sock = socket.socket(socket.AF_INET if family == 4 else socket.AF_INET6,
+                             socket.SOCK_STREAM if kind == "tcp" else socket.SOCK_DGRAM)
+        sock.bind((address, port))
+        if kind == "tcp":
+            sock.listen()
+        listeners[sock] = (address, kind, port)
     os.setgroups([])
     os.setgid(61002)
     os.setuid(61002)
@@ -117,7 +122,9 @@ def receive(run):
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "receive":
+    if sys.argv[1] == "receive" and "ENDPOINTS" in globals():
+        listen(ENDPOINTS)
+    elif sys.argv[1] == "receive":
         receive(sys.argv[2])
     else:
         sender(sys.argv[2], int(sys.argv[3]), sys.argv[4])

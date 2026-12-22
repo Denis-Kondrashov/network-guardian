@@ -196,7 +196,11 @@ def supervise(directory, identity, fd, profile, *args):
     if profile == "observation":
         capture = Capture(root / "logs" / state["run"], qmp_path(identity).with_name(state["run"]))
     console = root / "logs/console.log"
-    with capture as sink, subprocess.Popen(args, pass_fds=(int(fd),), stdout=subprocess.PIPE,
+    # filter-dump feeds the default UTC RTC through local mktime at startup.
+    # Keep the wall clock unchanged and scope the timezone to this QEMU process.
+    environment = dict(os.environ, TZ="UTC0") if profile == "observation" else None
+    with capture as sink, subprocess.Popen(args, env=environment, pass_fds=(int(fd),),
+                                          stdout=subprocess.PIPE,
                                           stderr=subprocess.STDOUT) as vm, selectors.DefaultSelector() as poll:
         poll.register(vm.stdout, selectors.EVENT_READ)
         if sink:

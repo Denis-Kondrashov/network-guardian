@@ -164,7 +164,7 @@ def limit_pcap():
     resource.setrlimit(resource.RLIMIT_FSIZE, (2097152, 2097152))
 
 
-def collect(tx, rx, right, table):
+def collect(tx, rx, right, table, workload):
     with ExitStack() as stack:
         log = stack.enter_context(tempfile.TemporaryFile(dir="/run"))
         pcap = stack.enter_context(tempfile.TemporaryFile(dir="/run"))
@@ -183,14 +183,14 @@ def collect(tx, rx, right, table):
         require(select.select([capture.stderr], [], [], 5)[0], "capture readiness timeout")
         first = capture.stderr.readline()
         require(b"listening on " + right.encode() in first, f"capture not ready: {first!r}")
-        if FAULT:
+        if FAULT and workload is series:
             install(tx, table, 1)
             require(not any(counters(tx, table, 1).values()), "fault setup failed")
             signal.alarm(2 if FAULT == "timeout" else 10)
             print("armed", flush=True)
             input()
             raise RuntimeError("unexpected fault acknowledgement")
-        steps = series(tx, table, receiver, capture)
+        steps = workload(tx, table, receiver, capture)
         require(not call("ip", "netns", "pids", tx), "sender still active")
         # A grace period alone cannot prove completion. Replay also checks TCP closure.
         time.sleep(0.35)
@@ -209,7 +209,7 @@ def collect(tx, rx, right, table):
                     pcap=base64.b64encode(packets).decode(), ready=True, complete=True)
 
 
-def main():
+def main(workload=series):
     require(os.geteuid() == 0 and Path("/etc/ng-lab-id").read_text().strip() == IDENTITY
             and call("hostname") == "ng-lab" and call("systemd-detect-virt") == "kvm"
             and re.fullmatch("[0-9a-f]{32}", RUN), "not the confirmed guest")
@@ -224,14 +224,15 @@ def main():
     with ExitStack() as stack:
         setup(stack, tx, rx, left, right)
         try:
-            result = collect(tx, rx, right, table)
+            result = collect(tx, rx, right, table, workload)
         except (InterruptedError, EOFError, TimeoutError) as exc:
             outcome = "timeout" if isinstance(exc, TimeoutError) else "disconnect"
             if FAULT != outcome:
                 raise
         finally:
             signal.alarm(0)
-            remove(tx, table)
+            if workload is series:
+                remove(tx, table)
             for ns in (tx, rx):
                 require(not call("ip", "netns", "pids", ns), "worker still running in " + ns)
     require(tag not in call("ip", "netns", "list") and tag not in call("ip", "-o", "link"),
@@ -244,7 +245,3 @@ def main():
         raise SystemExit(124 if outcome == "timeout" else 125)
     result.update(clean=True, run=RUN, version=2)
     print(json.dumps(result), flush=True)
-
-
-if __name__ == "__main__":
-    main()
