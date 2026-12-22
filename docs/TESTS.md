@@ -1,4 +1,4 @@
-# Проверки этапов 1, 1.1, 2.0, 2.1A и 2.1A.1 · 22 декабря 2026 года
+# Проверки этапов 1, 1.1, 2.0, 2.1A, 2.1A.1 и [2.1B](#tests-21b) · 22 декабря 2026 года
 
 Набор Rust содержит 105 тестов. [При переносе](AUDIT-TRANSFER.md) сохранены 96 прежних и добавлены 9 регрессий. [Аудит этапа 1.1](AUDIT-STAGE-1.1.md) даёт фактические результаты по профилям. Ниже сохранены результаты и имена всех 57 тестов базы. Семь тестов process_isolation используют общий модуль common и выполняют работу отложенного автомата через LocalEngine::drain. Проверки прежних результатов сохранены.
 
@@ -266,3 +266,24 @@ git status --short --branch
 | R9 | independence · `service_cannot_reuse_evidence_from_detached_adapters` | Замена адаптеров, отзыв Direct B, требование новой пробы A и обслуживание созревшего таймера C. |
 
 Итог по целям — 3 lib, 4 cli, 7 contracts, 11 independence, 22 lifecycle, 17 policy, 7 process_isolation, 32 runtime, 2 scale. Внутренние роли двух контроллеров и работника не прибавляют имён. Проверки в одном потоке относятся к запуску тестов через libtest. Внутри конкурентных сценариев по-прежнему работают отдельные потоки и процессы.
+
+<a id="tests-21b"></a>
+## 2.1B · проверка при запуске ELF
+
+После загрузки [проверенного окружения](LAB.md#local-env) из корня клона выполнены следующие команды. Нужны системный cc, qemu-img и возможность открыть loopback-сокет.
+
+```bash
+bash scripts/prepare-ubuntu.sh --check
+python3 -B -m unittest discover -s scripts/lab -p test_enforcement.py -v
+python3 -B -m unittest discover -s scripts/lab -v
+bash scripts/check.sh
+cargo test --workspace --all-features --locked --offline --release
+for script in scripts/*.sh scripts/lab/lab; do bash -n "$script" || exit 1; done
+shellcheck scripts/*.sh scripts/lab/lab
+git diff --check
+git diff --cached --check
+```
+
+Пройдены 105 Rust-тестов в каждом профиле, 70 дополнительных TCP-испытаний, demo с нулём нарушений, все проверки check.sh и shell. В Python прошли 96 тестов без пропусков. Сохранены 68 прежних. [28 новых](../scripts/lab/test_enforcement.py) проверяют компиляцию гостевой команды, независимую полноту плана, порты, контрольные данные, SYN, исход и идентичность запуска, профиль, аудит, подмену и потерю доказательств. Пример регрессии — test_foreign_payload_on_allowed_tuple отличает чужой маркер от утечки, test_denied_marker_on_different_port обнаруживает перенесённый запрещённый маркер.
+
+Отдельно выполнены [обе команды KVM и оба режима повторного анализа](LAB.md#enforcement). В 2.1B обычный отчёт должен подтверждать минимальный UDP до расширения, 110 отказов и 150 штатных доставок на каждое из шести сочетаний. Отрицательный контроль не входит в эти числа. [Итог, искажения копий и измерения CPU/RAM](AUDIT-STAGE-2.1B.md).
