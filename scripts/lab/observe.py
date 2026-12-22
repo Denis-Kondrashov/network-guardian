@@ -142,11 +142,14 @@ def execute(root, identity, normal, suite=None):
 def marker(root, session, phase):
     tag = f"ng-observe-{session['run']}-{phase}"
     response = guest.remote(root, session, f"""python3 -I -c '
-import socket
+import socket, time
 s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+start=time.time_ns() // 1000
 s.sendto(b"{tag}", ("10.0.2.2", 44881))
-print("{tag}")'""", timeout=8)
-    require(response == tag, "SSH не подтвердил маркер")
+print("{tag}", start, time.time_ns() // 1000)'""", timeout=8)
+    name, before, after = response.split()
+    require(name == tag, "SSH не подтвердил маркер")
+    return [phase, int(before), int(after)]
 
 
 def controller(run, identity, fault=None, *, extra="", receiver=""):
@@ -159,7 +162,7 @@ def controller(run, identity, fault=None, *, extra="", receiver=""):
             + (extra or "main()"))
 
 
-def trial(root, identity, session, fault=None, *, bundle=controller, cycles=10):
+def trial(root, identity, session, fault=None, *, bundle=controller, cycles=10, markers=None):
     machine.running(root, identity, session)
     guest.identify(root, identity, session)
     run = uuid.uuid4().hex if fault else session["run"]
@@ -194,7 +197,9 @@ ip -o link""", timeout=10)
                 line = ssh.stdout.readline()
                 require(line.strip() == f"blocked {cycle}", f"Нет подтверждения блока {cycle}")
                 pid = machine.running(root, identity, session)
-                marker(root, session, str(cycle))
+                receipt = marker(root, session, str(cycle))
+                if markers is not None:
+                    markers.append(receipt)
                 print(f"Цикл {cycle + 1}/{cycles}, блок подтверждён, SSH и QMP PID {pid} доступны",
                       flush=True)
                 ssh.stdin.write("continue\n")

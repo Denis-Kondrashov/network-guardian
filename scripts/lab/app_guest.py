@@ -24,7 +24,8 @@ def snapshot(pid):
     base = Path("/proc") / str(pid)
     status = dict(line.split(":", 1) for line in (base / "status").read_text().splitlines())
     exe = (base / "exe").stat()
-    return dict(pid=pid, parent=int(status["PPid"]), tracer=int(status["TracerPid"]),
+    ticks = int((base / "stat").read_text().rsplit(")", 1)[1].split()[19])
+    return dict(pid=pid, start_ticks=ticks, parent=int(status["PPid"]), tracer=int(status["TracerPid"]),
                 uid=status["Uid"].split(), gid=status["Gid"].split(), groups=status["Groups"].split(),
                 caps=[int(v, 16) for k, v in status.items() if k.startswith("Cap")],
                 nnp=int(status["NoNewPrivs"]), dev=exe.st_dev, ino=exe.st_ino,
@@ -38,7 +39,7 @@ def start_probe(tx, folder, files, spec):
     prefix = folder / str(spec["ports"][0])
     if spec["mode"] != "plain":
         cmd += ["strace", "-ff", "-qq", "-s", "160", "-o", str(prefix),
-                "-e", "trace=execve,clone,clone3,fork,socket,bind,connect,sendto,exit_group"]
+                "-e", "trace=execve,execveat,clone,clone3,fork,vfork,%network,exit_group"]
     shell = 'exec "$@"'
     if spec["mode"] in ("managed", "live"):
         shell = 'exec 3<&0; "$@" <&3 3<&- & wait "$!"'
@@ -49,10 +50,25 @@ def start_probe(tx, folder, files, spec):
                     env={"PATH": "/usr/sbin:/usr/bin", "LC_ALL": "C"})
 
 
-def read_result(proc, kill_manager):
+def audit_clock():
+    # CLOCK_REALTIME_COARSE on this Linux ABI. The audit subsystem stamps in this domain.
+    return time.clock_gettime_ns(5) // 1_000_000
+
+
+def read_result(proc, kill_manager, start, audit):
     line = proc.stdout.readline().strip()
     require(line.startswith("started "), f"probe failed to start {line}")
-    task = snapshot(int(line.split()[3]))
+    end = audit_clock()
+    pid = int(line.split()[3])
+    handle = os.pidfd_open(pid)
+    try:
+        task = snapshot(pid)
+        require(not select.select([handle], [], [], 0)[0], "task exited during snapshot")
+    finally:
+        os.close(handle)
+    receipt = None
+    if line.endswith(" result socket -1 13"):
+        receipt = audit.confirm(pid)
     if kill_manager:
         parent = task["parent"]
         manager = Path("/proc") / str(parent)
@@ -66,13 +82,17 @@ def read_result(proc, kill_manager):
             require(select.select([fd], [], [], 2)[0], "manager did not exit")
         finally:
             os.close(fd)
+    # The next operation cannot start until the ELF receives this acknowledgement.
+    resume = audit_clock()
     proc.stdin.write("+")
     proc.stdin.flush()
-    return dict(line=line, task=task, end=proc.stdout.readline().strip())
+    return dict(line=line, task=task, end=proc.stdout.readline().strip(),
+                audit_ms=[start, end], receipt=receipt), resume
 
 
-def launch_pair(tx, folder, files, pair):
+def launch_pair(tx, folder, files, pair, audit):
     start = time.time_ns() // 1000
+    lower_ms = audit_clock()
     with ExitStack() as stack:
         tasks = []
         for spec in pair:
@@ -81,8 +101,11 @@ def launch_pair(tx, folder, files, pair):
             tasks.append((proc, spec))
         rows = []
         for proc, spec in tasks:
-            events = [read_result(proc, spec["mode"] == "live" and i == 0)
-                      for i in range(len(spec["ports"]))]
+            lower = lower_ms
+            events = []
+            for i in range(len(spec["ports"])):
+                event, lower = read_result(proc, spec["mode"] == "live" and i == 0, lower, audit)
+                events.append(event)
             rest, _ = proc.communicate(timeout=4)
             prefix = str(spec["ports"][0])
             traces = {}
@@ -91,10 +114,12 @@ def launch_pair(tx, folder, files, pair):
                 trace = path.read_text()
                 pos = trace.find('execve("/bin/sh"')
                 traces[path.suffix[1:]] = trace[max(pos, 0):]
-            rows.append(dict(plan=spec, events=events, rc=proc.returncode, traces=traces))
+            rows.append(dict(plan=spec, events=events, launcher=proc.pid,
+                             rc=proc.returncode, traces=traces))
             require(not rest, "extra probe output")
+        stop = time.time_ns() // 1000
         for row in rows:
-            row["window"] = [start, time.time_ns() // 1000]
+            row["window"] = [start, stop]
         return rows
 
 
@@ -157,7 +182,7 @@ def workload(tx, table, receiver, capture):
                     previous = mode
                 enabled = mode not in ("before", "after", "leak")
                 result["states"].append(policy.check(enabled))
-                result["rows"].extend(launch_pair(tx, folder, files, pair))
+                result["rows"].extend(launch_pair(tx, folder, files, pair, audit))
                 audit.collect()
             signal.alarm(0)
             time.sleep(.2)

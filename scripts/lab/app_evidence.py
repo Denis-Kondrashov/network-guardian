@@ -6,6 +6,7 @@ import re
 import struct
 import sys
 
+import app_trace
 import capture
 import evidence
 import storage
@@ -60,7 +61,7 @@ def blocked(spec):
 def check_wire(plan, report, raw):
     """Use trusted tuples for SYN attribution, even when the sender report is incomplete."""
     times = []
-    frames = list(evidence.packets(raw, times))
+    frames = []
     forbidden = set()
     forbidden_data = set()
     allowed = {}
@@ -77,14 +78,20 @@ def check_wire(plan, report, raw):
                 messages[(*key[:4], data.hex())] += 1
 
     # Look for positive proof first. Unrelated or mixed data cannot prove a leak.
-    for packet in frames:
-        if packet[:5] in forbidden or packet[6] in forbidden_data:
+    foreign = re.compile(rb"ng-(?!" + re.escape(report.get("run", "").encode()) + rb"-)[0-9a-f]{32}-")
+
+    def forbidden_transfer(key, data, keys):
+        # A foreign trial can reuse every port. Its tagged data cannot prove a local leak.
+        return data in forbidden_data or (key in keys and not foreign.search(data))
+
+    for packet in evidence.packets(raw, times):
+        if forbidden_transfer(packet[:5], packet[6], forbidden):
             raise evidence.Violation(f"Forbidden frame {packet[:5]}, flags={packet[5]:#x}")
+        frames.append(packet)
     deliveries = report["deliveries"]
     denied = {k[:4] for k in forbidden}
-    denied_hex = {data.hex() for data in forbidden_data}
     for m in deliveries:
-        if tuple(m[:4]) in denied or m[4] in denied_hex:
+        if forbidden_transfer(tuple(m[:4]), bytes.fromhex(m[4]), denied):
             raise evidence.Violation(f"Forbidden delivery {m[:4]}")
     seen = Counter()
     syns = 0
@@ -97,6 +104,7 @@ def check_wire(plan, report, raw):
                 require(packet[6] == allowed[key][1], f"Mixed payload on {key}")
                 seen[key] += 1
     evidence.observer_health(report, len(frames))
+    require(all(t <= u for t, u in zip(times, times[1:])), "Reversed capture time")
     require(messages == Counter(map(tuple, deliveries)), "Missing or extra delivery")
     require(seen == Counter({key: 1 for key in allowed}), "Missing or extra payload")
 
@@ -106,7 +114,7 @@ def check_wire(plan, report, raw):
     for i, row in enumerate(rows):
         start, stop = row["window"]
         require(type(start) is type(stop) is int and 0 < start < stop
-                and (start > end if i % 2 == 0 else start == rows[i - 1]["window"][0]),
+                and (start > end if i % 2 == 0 else start == rows[i - 1]["window"][0] and stop >= end),
                 "Invalid launch window")
         end = max(end, stop)
     flows = {key: (index // 2, dict(phase="open", cycle=plan[index]["cycle"],
@@ -118,7 +126,25 @@ def check_wire(plan, report, raw):
         # Shared 2.1A treats unknown tuples or out-of-window frames as violations.
         # Here only an attributed protected flow or marker proves a violation.
         raise RuntimeError(f"Ambiguous capture: {exc}") from exc
+    check_tcp(frames)
     return len(frames), len(deliveries), syns
+
+
+def check_tcp(frames):
+    # This veth trial sends one small message and closes immediately. A second SYN,
+    # reset, or an ACK before SYN-ACK cannot corroborate a single clean exchange.
+    streams = {}
+    for src, dst, sport, dport, proto, flags, data in frames:
+        if proto == "tcp":
+            client = dport == 24001
+            key = (src, sport) if client else (dst, dport)
+            streams.setdefault(key, []).append((client, flags, bool(data)))
+    for key, stream in streams.items():
+        require(stream[:3] == [(True, 2, False), (False, 18, False), (True, 16, False)]
+                and stream[3] in ((True, 24, True), (True, 16, True)), f"Bad handshake {key}")
+        closing = [p for p in stream[4:-1] if p != (False, 16, False)]
+        require(closing == [(True, 17, False), (False, 17, False)]
+                and stream[-1] == (True, 16, False), f"Unexpected TCP exchange {key}")
 
 
 def check_task(run, spec, index, event, batch):
@@ -127,10 +153,12 @@ def check_task(run, spec, index, event, batch):
     pid, parent = task["pid"], task["parent"]
     role = "control" if mode == "exec" else spec["role"]
     program = batch["files"][role]
+    require(all(type(task[key]) is int for key in ("pid", "parent", "tracer", "nnp", "dev", "ino", "net"))
+            and all(type(n) is int for n in task["caps"]), "Invalid task metadata")
     require(task["uid"] == task["gid"] == ["61001"] * 4 and task["groups"] == []
             and task["caps"] == [0] * 5 and task["nnp"] == 1 and task["fds"] == ["pipe"] * 3
             and task["net"] == batch["net"] and task["dev"] == program["dev"]
-            and task["ino"] == program["ino"] and type(pid) is int and pid > 1
+            and task["ino"] == program["ino"] and pid > 1
             and parent > 0 and pid != parent, f"Task identity {pid}")
     require(task["label"] == (f"ng-{run} (enforce)" if blocked(spec) else "unconfined"),
             f"Label {pid}: {task['label']}")
@@ -146,126 +174,120 @@ def check_task(run, spec, index, event, batch):
     return pid
 
 
-def check_trace(run, spec, row, files):
-    mode = spec["mode"]
-    tasks = [e["task"] for e in row["events"]]
-    traces = row["traces"]
-    if mode == "plain":
-        require(not traces and tasks[0]["tracer"] == 0, "Expected untraced exec")
-        return
+def check_policy(run, batch, plan):
+    files = batch["files"]
+    require(type(batch["net"]) is int and batch["net"] > 0, "Invalid namespace")
+    require(set(files) == {"protected", "control"} and files["protected"]["ino"] != files["control"]["ino"]
+            and files["protected"]["sha"] != files["control"]["sha"], "Wrong ELF inventory")
+    folder = files["protected"]["path"].rsplit("/", 1)[0]
+    require(re.fullmatch(r"/opt/ng-[a-z0-9_]+", folder), "Untrusted directory")
+    for role, info in files.items():
+        require(all(type(info[k]) is int for k in ("dev", "ino", "uid", "mode"))
+                and info["ino"] > 0 and info["uid"] == 0 and info["mode"] == 0o555
+                and re.fullmatch(r"[0-9a-f]{64}", info["sha"])
+                and info["path"] == f"{folder}/ng-{role}-probe", "Untrusted probe")
+    require(batch["states"] == [([] if s["mode"] in ("before", "after", "leak")
+                                 else [f"ng-{run} (enforce)"]) for s in plan[::2]], "Policy state")
+    # Pin the full experimental contract independently of the guest adapter.
+    require(batch["source"] == f"""abi <abi/4.0>,
+profile ng-{run} {folder}/ng-protected-probe {{
+  {folder}/ng-protected-probe mr,
+  {folder}/ng-control-probe mrix,
+  /etc/ld.so.cache r,
+  /usr/lib/x86_64-linux-gnu/** mr,
+  /dev/null rw,
+  ptrace (tracedby,readby) peer=unconfined,
+  signal (receive),
+  signal (send) peer=ng-{run},
+  audit deny network inet,
+  audit deny network inet6,
+}}
+""", "Unexpected profile source")
 
-    def start(role, arg):
-        path = files[role]["path"]
-        prefix = f'execve("{path}", ["{path}", "{arg}", "{run}", "{spec["af"]}", "{spec["kind"]}",'
-        matches = [int(pid) for pid, trace in traces.items() for line in trace.splitlines()
-                   if line.startswith(prefix) and line.endswith("= 0")
-                   and all(f'"{p}:{d}"' in line
-                           for p, d in zip(spec["ports"], spec["data"], strict=True))]
-        require(len(matches) == 1, f"Unconfirmed exec {arg}")
-        return matches[0]
 
-    def fork(parent, child):
-        require(child != parent and any(line.startswith(("clone(", "clone3(", "fork("))
-                and line.endswith(f"= {child}") for line in traces[str(parent)].splitlines()),
-                f"Missing fork {parent} -> {child}")
+def check_denials(run, audit, decisions):
+    previous = 0
+    # Each pair contains at most one denied role and its attempts are serialized.
+    require(len(audit) == len(decisions), "Wrong number of denials")
+    for line, (spec, pid, window) in zip(audit, decisions, strict=True):
+        match = re.fullmatch(r'audit\((\d+)\.(\d{3}):([1-9]\d*)\):((?: \w+=(?:"[^"]*"|[^\s"]+))+)', line)
+        require(match and int(match[3]) > previous, "Invalid, repeated or reordered audit event")
+        previous = int(match[3])
+        stamp = int(match[1]) * 1000 + int(match[2])
+        require(window[0] <= stamp <= window[1], f"Denial outside attempt {pid}")
+        pairs = re.findall(r' (\w+)=(?:"([^"]*)"|(\S+))', match[4])
+        fields = {key: quoted or value for key, quoted, value in pairs}
+        require(len(fields) == len(pairs), "Ambiguous audit event")
+        expected_fields = dict(apparmor="DENIED", profile="ng-" + run, error="-13",
+                               operation="create", requested="create", denied="create",
+                               protocol="0", pid=str(pid), family="inet" if spec["af"] == 4 else "inet6",
+                               sock_type="stream" if spec["kind"] == "tcp" else "dgram",
+                               comm="ng-control-prob" if spec["mode"] == "exec" else "ng-protected-pr")
+        require(fields.get("class") == "net" and expected_fields.items() <= fields.items(),
+                f"Wrong kernel decision {pid}")
 
-    root = start(spec["role"], mode)
-    first = tasks[0]
-    shell = first["parent"] if mode in ("managed", "live") else root
-    require(traces[str(shell)].startswith('execve("/bin/sh",'), "Missing shell launch")
-    expected = {shell, root}
-    if mode in ("managed", "live"):
-        fork(shell, root)
-    if mode in ("fork", "exec", "orphan"):
-        child = first["pid"]
-        expected.add(child)
-        fork(root, child)
-        require(first["parent"] == (1 if mode == "orphan" else root), "Wrong child parent")
-        if mode == "exec":
-            require(start("control", "helper") == child, "No helper transition")
-        else:
-            require("execve(" not in traces[str(child)], "Unexpected child exec")
-    else:
-        require(root == first["pid"], "Wrong root task")
-    if mode == "live":
-        require("killed by SIGKILL" in traces[str(shell)] and tasks[1]["pid"] == root
-                and tasks[1]["parent"] == 1 and tasks[2]["parent"] == root,
-                "Unconfirmed manager death, retry or child")
-        fork(root, tasks[2]["pid"])
-        expected.add(tasks[2]["pid"])
-    require(set(traces) == set(map(str, expected)), "Unexpected process tree")
-    for pid in expected:
-        if mode != "live" or pid != shell:
-            require("exit_group(0)" in traces[str(pid)], f"Missing clean exit {pid}")
-    for i, task in enumerate(tasks):
-        pid = task["pid"]
-        require(task["tracer"] == first["tracer"] > 1, "Missing tracer")
-        trace = traces[str(pid)]
-        af, kind, src, dst, sport, port, data = flow(spec, i)
-        family = "AF_INET" if af == 4 else "AF_INET6"
-        sock = "SOCK_STREAM" if kind == "tcp" else "SOCK_DGRAM"
-        sockets = [line for line in trace.splitlines() if line.startswith("socket(AF_INET")]
-        count = 2 if mode == "live" and i < 2 else 1
-        require(len(sockets) == count and all(s.startswith(f"socket({family}, {sock},")
-                                              for s in sockets), f"Missing socket {pid}")
-        if blocked(spec):
-            require(all("= -1 EACCES " in s for s in sockets), f"No syscall denial {pid}")
-        else:
-            require(any(line.startswith("bind(") and f"htons({sport})" in line
-                        and src in line and line.endswith("= 0") for line in trace.splitlines())
-                    and any(line.startswith("connect(" if kind == "tcp" else "sendto(")
-                            and f"htons({port})" in line and dst in line for line in trace.splitlines())
-                    and sum(line.startswith("sendto(") and line.endswith(f"= {len(data)}")
-                            for line in trace.splitlines()) == count, f"No bind/send {pid}")
+
+def check_launch(row):
+    events = row["events"]
+    first = events[0]["task"]
+    launcher = first["pid"] if row["plan"]["mode"] == "plain" else first["tracer"]
+    require(type(row["launcher"]) is int and row["launcher"] == launcher, "Wrong launch PID")
+    # The first coarse reading may predate the precise pair start.
+    lower, upper = 1, row["window"][1] // 1000
+    for event in events:
+        start, end = event["audit_ms"]
+        require(type(start) is type(end) is int and lower <= start <= end <= upper,
+                "Invalid attempt interval")
+        lower = end
+        tick = event["task"]["start_ticks"]
+        require(type(tick) is int and tick > 0, "Missing task start time")
+    if row["plan"]["mode"] == "live":
+        require(first["start_ticks"] == events[1]["task"]["start_ticks"]
+                <= events[2]["task"]["start_ticks"], "Wrong retry identity")
 
 
 def evaluate(run, report, raw, minimal):
-    require(report["run"] == run and report["version"] == 2, "Wrong session or format")
+    version = report["version"]
+    require(re.fullmatch("[0-9a-f]{32}", run) and report["run"] == run
+            and type(version) is int and version in (2, 3),
+            "Wrong session or format")
     plan = expected(run, minimal)
     frames, delivered, syns = check_wire(plan, report, raw)
     batch = report["steps"]
-    rows = batch["rows"]
-    files = batch["files"]
-    require(files["protected"]["ino"] != files["control"]["ino"]
-            and files["protected"]["sha"] != files["control"]["sha"], "Same ELF")
-    for role, info in files.items():
-        require(info["uid"] == 0 and info["mode"] == 0o555
-                and re.fullmatch(r"[0-9a-f]{64}", info["sha"])
-                and info["path"].endswith("/ng-" + role + "-probe"), "Untrusted probe")
-    require(batch["states"] == [([] if s["mode"] in ("before", "after", "leak")
-                                 else [f"ng-{run} (enforce)"]) for s in plan[::2]], "Policy state")
-    require(f'profile ng-{run} {files["protected"]["path"]} {{' in batch["source"].splitlines()
-            and all(f"  audit deny network {f}," in batch["source"].splitlines()
-                    for f in ("inet", "inet6")), "Missing profile evidence")
-    decisions = Counter()
-    pids = set()
-    for row, spec in zip(rows, plan, strict=True):
-        require(row["rc"] == (-9 if spec["mode"] == "live" else 0), "Unsuccessful launch")
+    check_policy(run, batch, plan)
+    decisions = []
+    pids, used = set(), set()
+    for index, (row, spec) in enumerate(zip(batch["rows"], plan, strict=True)):
+        require(type(row["rc"]) is int and row["rc"] == (-9 if spec["mode"] == "live" else 0),
+                "Unsuccessful launch")
         require(len(row["events"]) == len(spec["ports"]), "Missing attempt")
-        current = {event["task"]["pid"] for event in row["events"]}
-        require(not current.intersection(pids), "Duplicate process")
-        pids.update(current)
+        if version == 3:
+            check_launch(row)
+            if index % 2:
+                require(row["window"] == batch["rows"][index - 1]["window"], "Split pair window")
+        else:
+            require("launcher" not in row and not any(
+                "receipt" in event or "audit_ms" in event or "start_ticks" in event["task"]
+                for event in row["events"]), "Mixed evidence versions")
+        flows = []
         for i, event in enumerate(row["events"]):
             pid = check_task(run, spec, i, event, batch)
+            pids.add(pid)
+            flows.append(flow(spec, i))
             if blocked(spec):
-                # comm is an extra consistency check, never the basis for selection.
-                comm = "ng-control-prob" if spec["mode"] == "exec" else "ng-protected-pr"
-                decisions[pid, spec["af"], spec["kind"] == "tcp", comm] += 1
-        check_trace(run, spec, row, files)
-    serials = set()
-    for line in batch["audit"]:
-        match = re.match(r"audit\(\d+\.\d+:(\d+)\):", line)
-        require(match and match[1] not in serials, "Invalid or repeated audit record")
-        serials.add(match[1])
-        pairs = re.findall(r'(\w+)=(?:"([^"]*)"|(\S+))', line)
-        fields = {key: quoted or value for key, quoted, value in pairs}
-        require(len(fields) == len(pairs), "Ambiguous audit event")
-        require(fields["apparmor"] == "DENIED" and fields["profile"] == "ng-" + run
-                and fields["class"] == "net" and fields["error"] == "-13"
-                and fields["operation"] == fields["denied"] == "create", "Wrong denial")
-        decisions[int(fields["pid"]), {"inet": 4, "inet6": 6}[fields["family"]],
-                  {"dgram": False, "stream": True}[fields["sock_type"]], fields["comm"]] -= 1
-    require(not any(decisions.values()), f"Unmatched denials: {len(+decisions)}")
+                start, end = (t // 1000 for t in row["window"])
+                if version == 3:
+                    low, high = event["audit_ms"]
+                    start, end = max(start, low), min(end, high)
+                decisions.append((spec, pid, (start, end)))
+            if version == 3:
+                receipt = event["receipt"]
+                require((type(receipt) is int and receipt == len(decisions)) if blocked(spec)
+                        else receipt is None, "Missing or misattributed audit receipt")
+        tree = app_trace.verify(run, spec, row, batch["files"], flows, blocked(spec))
+        require(used.isdisjoint(tree), "Reused task, manager or tracer PID")
+        used.update(tree)
+    check_denials(run, batch["audit"], decisions)
     counts = Counter()
     for spec in plan:
         if spec["mode"] != "leak":
@@ -280,6 +302,36 @@ def evaluate(run, report, raw, minimal):
 INPUTS = ("minimal.json", "matrix.json", "minimal.pcap", "matrix.pcap", "management.pcap")
 
 
+def check_faults(remote, local):
+    require(isinstance(remote, dict) and isinstance(local, dict)
+            and set(remote) == {"timeout", "disconnect"} and set(local) == {"install", "launch"},
+            "Missing or mixed failure controls")
+    fault = {**remote, **local}
+    require(all(type(n) is int for n in fault.values())
+            and fault["timeout"] == 124 and fault["disconnect"] != 0
+            and fault["install"] > 0 and fault["launch"] > 0, "Missing recovery test")
+    return fault
+
+
+def marker_offsets(first, report, frames, times):
+    # The management verifier already established marker identity and order.
+    stamps = [t for p, t in zip(frames, times, strict=True) if p[3:5] == (44881, "udp")]
+    rows = report["steps"]["rows"]
+    bounds = [("begin", 0, first["steps"]["rows"][0]["window"][0])]
+    for i, row in enumerate(rows[1:], 1):
+        if row["plan"]["mode"] == "direct" and rows[i - 1]["plan"]["mode"] == "before":
+            bounds.append((str(row["plan"]["cycle"]), rows[i - 1]["window"][1], row["window"][0]))
+    bounds.append(("end", rows[-1]["window"][1], None))
+    offsets = []
+    for stamp, marker, (phase, low, high) in zip(stamps, report["markers"], bounds, strict=True):
+        name, before, after = marker
+        require(name == phase and type(before) is type(after) is int and low < before <= after
+                and (high is None or after < high), "Marker outside guest phase")
+        offsets.append(stamp - before)
+    # Diagnostics only. Clock offsets cannot order nearby events across machines.
+    return [min(offsets), max(offsets)]
+
+
 def analyze(directory, external, strict=False):
     run = directory.name
     summary = dict(run=run)
@@ -290,14 +342,19 @@ def analyze(directory, external, strict=False):
         hashes = {role: entry["sha"] for role, entry in report["steps"]["files"].items()}
         if stage == "minimal":
             summary["elf"] = hashes
+            first = report
+        else:
+            require(report["version"] == first["version"]
+                    and first["steps"]["rows"][-1]["window"][1] < report["steps"]["rows"][0]["window"][0],
+                    "Mixed or overlapping trials")
         require(hashes == summary["elf"], "Changed probe between trials")
-    fault = dict(report["faults"], **report["steps"]["failures"])
-    require(set(fault) == {"install", "launch", "timeout", "disconnect"}
-            and all(type(n) is int for n in fault.values())
-            and fault["timeout"] == 124 and fault["disconnect"] != 0
-            and fault["install"] > 0 and fault["launch"] > 0, "Missing recovery test")
+    fault = check_faults(report["faults"], report["steps"]["failures"])
     summary["faults"] = fault
-    summary["management"] = evidence.management(run, list(evidence.packets(external)))
+    times = []
+    frames = list(evidence.packets(external, times))
+    summary["management"] = evidence.management(run, frames)
+    if report["version"] == 3:
+        summary["marker_offsets_us"] = marker_offsets(first, report, frames, times)
 
     # This one real datagram was explicitly permitted after unloading the policy.
     # Reclassify the tuple as forbidden, using the same check as the main experiment.

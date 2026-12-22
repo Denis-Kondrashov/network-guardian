@@ -56,8 +56,20 @@ class EvidenceTest(unittest.TestCase):
         for ino, role in enumerate(("protected", "control"), 1):
             self.batch["files"][role] = dict(dev=7, ino=ino, uid=0, mode=0o555, sha=str(ino)*64,
                                              path=f"/opt/ng-sample/ng-{role}-probe")
-        self.batch["source"] = (f"profile {PROFILE} /opt/ng-sample/ng-protected-probe {{\n"
-                                "  audit deny network inet,\n  audit deny network inet6,\n}")
+        self.batch["source"] = f"""abi <abi/4.0>,
+profile {PROFILE} /opt/ng-sample/ng-protected-probe {{
+  /opt/ng-sample/ng-protected-probe mr,
+  /opt/ng-sample/ng-control-probe mrix,
+  /etc/ld.so.cache r,
+  /usr/lib/x86_64-linux-gnu/** mr,
+  /dev/null rw,
+  ptrace (tracedby,readby) peer=unconfined,
+  signal (receive),
+  signal (send) peer={PROFILE},
+  audit deny network inet,
+  audit deny network inet6,
+}}
+"""
         for pair in app_plan.plan(RUN, True):
             for spec in pair:
                 self.add(spec)
@@ -70,19 +82,20 @@ class EvidenceTest(unittest.TestCase):
         path = elf["path"]
         sec = ("before", "direct", "after").index(mode) + 1
         port, data = spec["ports"][0], bytes.fromhex(spec["data"][0])
-        task = dict(pid=pid, parent=9, tracer=9, uid=["61001"]*4, gid=["61001"]*4, groups=[],
+        tracer = 200 + len(self.rows)
+        task = dict(pid=pid, parent=tracer, tracer=tracer, uid=["61001"]*4, gid=["61001"]*4, groups=[],
                     caps=[0]*5, nnp=1, dev=7, ino=elf["ino"], label="unconfined", net=100,
                     fds=["pipe"]*3)
         trace = ('execve("/bin/sh", []) = 0\n'
                  f'execve("{path}", ["{path}", "{mode}", "{RUN}", "4", "udp", '
-                 f'"{port}:{data.hex()}"]) = 0\nsocket(AF_INET, SOCK_DGRAM, 0) = ')
+                 f'"/opt/ng-sample/ng-control-probe", "{port}:{data.hex()}"]) = 0\nsocket(AF_INET, SOCK_DGRAM, 0) = ')
         if role == "protected" and mode == "direct":
             task["label"] = PROFILE + " (enforce)"
             result = "socket -1 13"
             trace += "-1 EACCES (Permission denied)\n"
             self.batch["audit"].append(
-                f'audit(1.123:1): apparmor="DENIED" profile="{PROFILE}" pid={pid} class="net" '
-                'comm="ng-protected-pr" operation="create" denied="create" error=-13 family="inet" sock_type="dgram"')
+                f'audit(2.000:1): apparmor="DENIED" profile="{PROFILE}" pid={pid} class="net" '
+                'comm="ng-protected-pr" operation="create" denied="create" error=-13 family="inet" sock_type="dgram" protocol=0 requested="create"')
         else:
             result = f"sendto {len(data)} 0"
             trace += (f"3\nbind(3, 192.0.2.1, htons({port})) = 0\n"
@@ -90,7 +103,7 @@ class EvidenceTest(unittest.TestCase):
             addresses = ["192.0.2.1", "192.0.2.2", port, 24002]
             self.frames.append((sec, packet(*addresses, 0, data)))
             self.report["deliveries"].append([*addresses, data.hex()])
-        line = (f"started {role} {RUN} {pid} 9 main attempt {port} {mode} 4 udp result {result}")
+        line = (f"started {role} {RUN} {pid} {tracer} main attempt {port} {mode} 4 udp result {result}")
         event = dict(task=task, line=line, end=f"complete {port}")
         self.rows.append(dict(plan=spec, events=[event], rc=0,
                               traces={str(pid): trace + "exit_group(0) = ?\n"},

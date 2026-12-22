@@ -39,21 +39,23 @@ def experiment(root, identity, session, directory):
     observe.check_network(root, session)
     run = session["run"]
     binaries = build()
-    observe.marker(root, session, "begin")
+    markers = [observe.marker(root, session, "begin")]
     for minimal, stage in [(True, "minimal"), (False, "matrix")]:
         bundle = bundle_for(run, binaries, minimal)
         if not minimal:
             faults = {kind: observe.trial(root, identity, session, kind, bundle=bundle)
                       for kind in ("timeout", "disconnect")}
-        report = observe.trial(root, identity, session, bundle=bundle, cycles=0 if minimal else 10)
+        report = observe.trial(root, identity, session, bundle=bundle, cycles=0 if minimal else 10,
+                               markers=markers)
         if not minimal:
             report["faults"] = faults
+            markers.append(observe.marker(root, session, "end"))
+            report["markers"] = markers
         raw = base64.b64decode(report.pop("pcap"), validate=True)
         (directory / (stage + ".pcap")).write_bytes(raw)
         storage.atomic(directory / (stage + ".json"), json.dumps(report, indent=2))
         if minimal:
             print("Минимальный UDP", app_evidence.evaluate(run, report, raw, True), flush=True)
-    observe.marker(root, session, "end")
     return {role: value[1] for role, value in binaries.items()}
 
 

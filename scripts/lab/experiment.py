@@ -243,5 +243,5 @@ def main(workload=series):
             receipt.write(outcome + "\n")
             os.fchmod(receipt.fileno(), 0o644)
         raise SystemExit(124 if outcome == "timeout" else 125)
-    result.update(clean=True, run=RUN, version=2)
+    result.update(clean=True, run=RUN, version=2 if workload is series else 3)
     print(json.dumps(result), flush=True)
