@@ -461,8 +461,31 @@ impl State {
         self.connect(now)
     }
 
+    pub(super) fn request_guard(
+        &mut self,
+        binding: Binding,
+        operation: Operation,
+        now: u64,
+    ) -> Result<(), Error> {
+        if self.instance.generation == 0 {
+            self.bump()?;
+        }
+        self.issue_work(Some(binding), operation, None, None, now)
+    }
+
     fn issue(
         &mut self,
+        operation: Operation,
+        target: Option<Resource>,
+        lease: Option<Lease>,
+        now: u64,
+    ) -> Result<(), Error> {
+        self.issue_work(None, operation, target, lease, now)
+    }
+
+    fn issue_work(
+        &mut self,
+        binding: Option<Binding>,
         operation: Operation,
         target: Option<Resource>,
         lease: Option<Lease>,
@@ -481,6 +504,7 @@ impl State {
         }
         self.serial = self.serial.checked_add(1).ok_or_else(|| self.exhaust())?;
         self.work = Some(Work {
+            binding,
             instance: self.instance,
             operation,
             target,
@@ -522,12 +546,7 @@ impl State {
         }
     }
 
-    pub(super) fn complete(
-        &mut self,
-        work: Work,
-        result: Result<Inventory, Error>,
-        now: u64,
-    ) -> Result<(), Error> {
+    pub(super) fn check_work(&self, work: Work, now: u64) -> Result<(), Error> {
         if self.work != Some(work)
             || work.instance != self.instance
             || work.revision != self.changed_at
@@ -535,6 +554,16 @@ impl State {
         {
             return Err(Error::StaleEvent);
         }
+        Ok(())
+    }
+
+    pub(super) fn complete(
+        &mut self,
+        work: Work,
+        result: Result<Inventory, Error>,
+        now: u64,
+    ) -> Result<(), Error> {
+        self.check_work(work, now)?;
         self.work = None;
         let next = result.and_then(|inv| self.observe(work, &inv, now));
         if let Err(error) = next {
@@ -550,6 +579,9 @@ impl State {
             return Err(Error::Observation);
         }
         inv.check_ownership(self.instance.route)?;
+        if inv.path.is_some() {
+            return Err(Error::Observation);
+        }
         match w.operation {
             Operation::Inspect => {
                 if self.adopted {
@@ -742,6 +774,52 @@ impl State {
 mod limits {
     use super::*;
     use crate::scenario::*;
+
+    #[test]
+    fn exhausted_revision_blocks_fresh_install_but_preserves_guard_revocation() {
+        let mut c = Coordinator::deferred(profile()).unwrap();
+        register_apps(&mut c).unwrap();
+        let binding = Binding {
+            group: Group::Tree(CHROME),
+            generation: 1,
+        };
+        c.version.revision = u128::MAX;
+        assert_eq!(
+            c.request_guard(A, binding, Operation::Guard),
+            Err(Error::Exhausted)
+        );
+        assert_eq!(c.guard(A, binding.group), Ok(None));
+        c.request_guard(A, binding, Operation::Revoke).unwrap();
+        let work = c.state(A).unwrap().work.unwrap();
+        assert_eq!(work.operation, Operation::Revoke);
+        assert_eq!(work.revision, u128::MAX);
+    }
+
+    #[test]
+    fn exhausted_guard_serial_cancels_install_without_wrapping_or_touching_b() {
+        let mut c = Coordinator::deferred(profile()).unwrap();
+        register_apps(&mut c).unwrap();
+        let binding = Binding {
+            group: Group::Tree(CHROME),
+            generation: u64::MAX,
+        };
+        let before = *c.state(B).unwrap();
+        c.routes.get_mut(&A).unwrap().serial = u64::MAX - 1;
+        c.request_guard(A, binding, Operation::Guard).unwrap();
+        let last = c.state(A).unwrap().work.unwrap();
+        assert_eq!(last.sequence, u64::MAX);
+        assert_eq!(c.revoke(A), Err(Error::Exhausted));
+        assert_eq!(
+            c.complete(last, Err(Error::Cancelled)),
+            Err(Error::StaleEvent)
+        );
+        let status = c.guard(A, binding.group).unwrap().unwrap();
+        assert_eq!(status.evidence.state, GuardState::Unknown);
+        assert_eq!(status.error, Some(Error::Exhausted));
+        assert!(status.debt && status.work.is_none());
+        assert_eq!(c.state(A).unwrap().serial, u64::MAX);
+        assert_eq!(*c.state(B).unwrap(), before);
+    }
 
     #[test]
     fn exhausted_probe_timer_work_and_generation_cannot_wrap() {

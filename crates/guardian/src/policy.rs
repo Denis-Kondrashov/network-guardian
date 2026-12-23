@@ -191,6 +191,7 @@ pub const HISTORY_LIMIT: usize = 65_536;
 #[derive(Clone)]
 struct Lineage {
     root: ProcessId,
+    root_app: App,
     controlled: bool,
     app: App,
     origin: Origin,
@@ -256,6 +257,7 @@ impl Processes {
             Origin::Child(parent) => self.known(parent).ok_or(Error::InvalidProcess)?.clone(),
             _ => Lineage {
                 root: id,
+                root_app: app,
                 controlled: origin == Origin::Controlled,
                 app,
                 origin,
@@ -292,6 +294,23 @@ impl Processes {
         h.live = None;
         self.live.remove(&id);
         Ok(())
+    }
+
+    // A barrier may still be needed after the root exits. A child's own
+    // mandatory rule must never turn an unbound ancestor into a bound root.
+    pub(crate) fn supports_guard(&self, rules: &Rules, group: Group, route: RouteId) -> bool {
+        if self.supports(rules, group, route) {
+            return true;
+        }
+        let Group::Tree(root) = group else {
+            return false;
+        };
+        self.live.iter().any(|(&id, tree)| {
+            tree.root == root
+                && tree.controlled
+                && self.known(id).is_some()
+                && rules.apps.get(&tree.root_app) == Some(&route)
+        })
     }
 
     pub(crate) fn supports(&self, profile: &Rules, group: Group, route: RouteId) -> bool {

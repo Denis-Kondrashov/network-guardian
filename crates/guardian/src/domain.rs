@@ -53,7 +53,7 @@ pub enum Origin {
     Child(ProcessId),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Group {
     Tree(ProcessId),
     Docker,

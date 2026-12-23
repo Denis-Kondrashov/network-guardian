@@ -1,6 +1,7 @@
-//! Synthetic effects only. One inventory belongs to one route executor.
+//! Deferred work, adapter reports and synthetic effects. One inventory belongs to one route executor.
 //! Ownership is checked where the effect runs, not just when its reply arrives.
 use crate::domain::*;
+use crate::guard::{Binding, GuardEvidence};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -25,6 +26,7 @@ pub struct Lease {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Work {
+    pub binding: Option<Binding>,
     pub instance: Instance,
     pub operation: Operation,
     pub target: Option<Resource>,
@@ -36,6 +38,7 @@ pub struct Work {
 
 #[derive(Clone, Debug, Default)]
 pub struct Inventory {
+    pub(crate) path: Option<(Work, GuardEvidence)>,
     pub(crate) owner: Option<(u128, RouteId)>,
     pub(crate) serial: u64,
     pub guarded: bool,
@@ -51,6 +54,44 @@ pub struct Inventory {
 }
 
 impl Inventory {
+    /// Isolated barrier responses are never a full route inventory.
+    pub fn guard_report(work: Work, evidence: GuardEvidence) -> Result<Self, Error> {
+        if !GuardEvidence::supports(work.operation)
+            || work.binding != Some(evidence.binding)
+            || evidence.binding.generation == 0
+            || work.instance.generation == 0
+            || work.sequence == 0
+            || work.target.is_some()
+            || work.lease.is_some()
+        {
+            return Err(Error::Observation);
+        }
+        Ok(Self {
+            owner: Some((work.instance.session, work.instance.route)),
+            serial: work.sequence,
+            path: Some((work, evidence)),
+            ..Self::default()
+        })
+    }
+
+    pub(crate) fn guard_evidence(&self, work: Work) -> Result<GuardEvidence, Error> {
+        let (_, report) = self.path.ok_or(Error::Observation)?;
+        self.check_ownership(work.instance.route)?;
+        if !self.matches(work)
+            || work.binding != Some(report.binding)
+            || self.guarded
+            || self.lease.is_some()
+            || self.flows != 0
+            || self.flow_until.is_some()
+            || !self.owned.is_empty()
+            || !self.foreign.is_empty()
+            || self.missing.is_some()
+        {
+            return Err(Error::Observation);
+        }
+        Ok(report)
+    }
+
     pub(crate) fn check_ownership(&self, route: RouteId) -> Result<(), Error> {
         if self.unknown
             || !self.owned.is_disjoint(&self.foreign)
@@ -89,6 +130,9 @@ impl Inventory {
     }
 
     pub fn open(&mut self, permit: Lease, now: u64) -> Result<(), Error> {
+        if self.path.is_some() {
+            return Err(Error::Unsupported);
+        }
         self.expire(now);
         if self.lease != Some(permit) || !self.guarded || self.unknown {
             return Err(Error::InvalidGrant);
@@ -108,6 +152,9 @@ impl Inventory {
         next: Instance,
         survivors: &[Resource],
     ) -> Result<(), Error> {
+        if self.path.is_some() {
+            return Err(Error::Unsupported);
+        }
         self.check_ownership(previous.route)?;
         if previous.route != next.route
             || previous.session == next.session
@@ -142,6 +189,9 @@ impl Inventory {
     }
 
     pub fn apply(&mut self, work: Work, now: u64) -> Result<Self, Error> {
+        if work.binding.is_some() || self.path.is_some() {
+            return Err(Error::Unsupported);
+        }
         let Work {
             instance,
             operation,

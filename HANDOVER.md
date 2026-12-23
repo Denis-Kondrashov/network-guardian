@@ -1,5 +1,7 @@
 # Network Guardian · передача проекта и продолжение разработки
 
+**23 декабря 2026 · 2.2A.1**. В локальной `feature/linux-guard` от `0e45208` завершены [общие контракты Guard](docs/GUARD-CONTRACTS.md). [132 Rust-теста](docs/TESTS.md#guard-contracts) прошли в трёх режимах. Системная защита, платформенный адаптер и Failover не реализованы. [Следующий компонент](docs/NEXT-STEPS.md) требует отдельного задания.
+
 **23 декабря 2026 года · [исследование 2.1C](docs/AUDIT-STAGE-2.1C.md)**. Локальная feature/linux-access-revocation от dc05325. Измерение VALID, отзыв общего ресурса VIOLATION. Прежние ссылки работают у контроля. VM выключена. [Команды](docs/LAB.md#revocation). Следующий шаг по отдельному заданию — независимый запрет старого пути.
 
 **22 декабря 2026 года · независимая приёмка 2.1B завершена.** Ветка `review/linux-app-enforcement` от локальной `feature/linux-app-enforcement` на `3d328ad153c4609e62677d2b7d5018eb888e6c52`. [Быстрый перенос](#env) · [новой сессии](#agent) · [следующий эксперимент](docs/NEXT-STEPS.md). База передачи от 19 декабря — `feature/adapter-lifecycle`, `ad653686ad3f35a56e3fb08f2386fb291afb3eca`.
@@ -62,9 +64,10 @@ Flow → Coordinator::decide → policy::resolve + State::access → policy::dec
 
 | Файл | Ответственность и граница |
 |---|---|
-| [lib.rs](crates/guardian/src/lib.rs) | Экспортирует `adapters`, `domain`, `policy`, `runtime` и `scenario`. Сценарий не является источником производственных настроек. |
+| [lib.rs](crates/guardian/src/lib.rs) | Экспортирует `adapters`, `domain`, `guard`, `policy`, `runtime` и `scenario`. Сценарий не является источником производственных настроек. |
 | [domain.rs](crates/guardian/src/domain.rs) | Типы `ServerId(u32)`, `Server` с ожидаемым IPv4, `RouteId(char)`, `RouteSpec.hops`, `Instance`, `App`, `ProcessId`, `Origin`, `Owner`, `Group`, `Flow` и `Destination`. Выход `Decision` с `Path`, `Block` или `Direct`. Общие `Protection`, `Operation`, `Error`. |
 | [policy.rs](crates/guardian/src/policy.rs) | `Profile::compile` проверяет профиль и строит индексы `Rules`. `Processes::register/exit` ведут историю PID и `Lineage`. `binding`, `site_route`, `resolve` и `decide` выбирают действие по данным и снимку доступа. В этой функции нет I/O, вызовов движка или глобальной изменяемой политики. |
+| [guard.rs](crates/guardian/src/guard.rs) и [runtime/guards.rs](crates/guardian/src/runtime/guards.rs) | Поколение группы, раздельные результаты отзыва, состояния и сверка нескольких групп через один исполнитель маршрута. |
 | [runtime/mod.rs](crates/guardian/src/runtime/mod.rs) | `Coordinator` владеет политикой, реестром процессов, часами и `BTreeMap<RouteId, State>`. Принимает `Action` с номером и `Version`, пробы, предупреждения о потерях, таймеры и отчёты. `restart` в памяти и `recover` нового владельца решают разные задачи. |
 | [runtime/route.rs](crates/guardian/src/runtime/route.rs) | Автомат `State`. Проверяет допустимость трафика, ведёт цели и поколения ресурсов, таймер, пробу, текущую работу, `error` и `debt`. `observe` после каждого отчёта выбирает следующий шаг. Внизу файла тесты `limits`. |
 | [adapters.rs](crates/guardian/src/adapters.rs) | `Resource`, `Kind`, `Lease`, `Work`, `Inventory`. Модель проверяет владение при исполнении, применяет эффект, отклоняет старый вызов, отзывает истёкшее разрешение и передаёт проверенные ресурсы. `ModelEngine` и `ModelNetwork` задают однократные отказы для встроенной `Model`. |
@@ -585,7 +588,7 @@ cargo run --release --locked --offline --example shapes -- unique 2000
 
 Готовое первое сообщение для продолжения без сетевых действий.
 
-> Продолжаем с локальной feature/linux-access-revocation. Проверь историю от dc05325, результаты и ограничения AUDIT-STAGE-2.1C. Не заменяй местные коммиты удалённым main. Прочитай AUDIT-STAGE-2.1B-REVIEW, STAGE-2.1C-PLAN и FAILOVER-DESIGN в docs. Прочитай AGENTS.md, STATUS, HANDOVER, аудиты 2.1A, 2.1A.1 и 2.1B, LAB, NEXT-STEPS и NG-09–16, NG-21, NG-29–38 в BACKLOG. Найди рабочую лабораторию и инструменты. 2.1B проверен в лаборатории на двух тестовых ELF. Следуй актуальному заданию владельца.
+> Проверь текущую ветку и историю от 0e45208. Этап 2.2A.1 в feature/linux-guard ограничен общими контрактами Rust. Прочитай AGENTS.md, HANDOVER.md, STATUS, GUARD-CONTRACTS, TESTS и NEXT-STEPS. Сохраняй ограничения 2.1C и независимость маршрутов. Следуй актуальному заданию владельца.
 
 <a id="index"></a>
 ## 12. Индекс документации и материалов переноса
@@ -601,7 +604,8 @@ cargo run --release --locked --offline --example shapes -- unique 2000
 | [README.md](README.md) | Актуальные команды 1.1 и границы симуляции. | Git |
 | [FIRST-RUN.ru.md](FIRST-RUN.ru.md) | История первоначального архива, установка и создание с нуля. Для нового клона использовать § 9. | Git |
 | [START-CODEX.ru.md](START-CODEX.ru.md) | Исходное ТЗ, критерии, ограничения и этапы 1–7. Требования к продукту сохраняются. Команды первичной инициализации уже выполнены. | Git |
-| [docs/STATUS.md](docs/STATUS.md) | Текущий статус лаборатории и границы проверок. | Git |
+| [docs/STATUS.md](docs/STATUS.md) | Текущий статус проекта и границы проверок. | Git |
+| [docs/GUARD-CONTRACTS.md](docs/GUARD-CONTRACTS.md) | Контракты и переходы 2.2A.1, требования к будущему адаптеру. | Git |
 | [docs/AUDIT-LAB-ACCEPTANCE.md](docs/AUDIT-LAB-ACCEPTANCE.md) | Дефекты, исправления, регрессии, архивы и границы приёмки 2.1A. | Git |
 | [docs/AUDIT-PORTABILITY-2.1A.1.md](docs/AUDIT-PORTABILITY-2.1A.1.md) | Перенос, вложенный KVM, сравнение двух стендов и ограничения измерений. | Git |
 | [docs/BACKLOG.md](docs/BACKLOG.md) | Отложенные задачи и критерии закрытия. | Git |

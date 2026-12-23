@@ -1,9 +1,13 @@
 //! One coordinator owns the virtual clock and serializes commands and observations.
+mod guards;
 mod route;
 mod service;
 use crate::adapters::{Inventory, Model, ModelEngine, ModelNetwork, Work};
 use crate::domain::*;
+use crate::guard::{Binding, GuardEvidence, GuardState};
 use crate::policy::{self, Access, Processes, Profile};
+pub use guards::GuardStatus;
+use guards::Guards;
 pub use route::*;
 pub use service::*;
 use std::collections::BTreeMap;
@@ -41,6 +45,7 @@ pub struct Coordinator {
     specs: Arc<[RouteSpec]>,
     processes: Processes,
     routes: BTreeMap<RouteId, State>,
+    guards: BTreeMap<RouteId, Guards>,
     model: Option<Model>,
     now: u64,
     version: Version,
@@ -94,6 +99,7 @@ impl Coordinator {
             specs: profile.routes.into(),
             processes: Processes::default(),
             routes,
+            guards: BTreeMap::new(),
             model: None,
             now: 0,
             version: Version {
@@ -170,12 +176,67 @@ impl Coordinator {
             .routes
             .get_mut(&work.instance.route)
             .ok_or(Error::UnknownRoute)?;
+        // A misdelivered barrier reply is stale even when the supplied
+        // handle happens to name a current transport operation.
+        if report
+            .as_ref()
+            .is_ok_and(|inv| inv.path.is_some_and(|(issued, _)| issued != work))
+        {
+            return Err(Error::StaleEvent);
+        }
+        if let Some(guards) = self.guards.get_mut(&work.instance.route) {
+            return guards.complete(s, &mut self.version, work, report, self.now);
+        }
         let active = s.work == Some(work);
         let result = s.complete(work, report, self.now);
         if active && result.is_err() {
             Self::invalidate_commands(&mut self.version, s);
         }
         result
+    }
+
+    pub fn guard(&self, id: RouteId, group: Group) -> Result<Option<GuardStatus>, Error> {
+        self.state(id)?;
+        Ok(self.guards.get(&id).and_then(|guards| guards.status(group)))
+    }
+
+    /// A fresh deferred executor can serve many group barriers. A barrier
+    /// report cannot inventory a transport or authorize VPN or Direct.
+    pub fn request_guard(
+        &mut self,
+        id: RouteId,
+        binding: Binding,
+        operation: Operation,
+    ) -> Result<(), Error> {
+        if self.model.is_some() || !GuardEvidence::supports(operation) {
+            return Err(Error::Unsupported);
+        }
+        let existing = self.guard(id, binding.group)?;
+        if operation == Operation::Guard && self.version.revision == u128::MAX {
+            return Err(Error::Exhausted);
+        }
+        // Keep inspection and cleanup available after the last member exits.
+        let cleanup = operation != Operation::Guard
+            && existing.is_some_and(|s| s.evidence.binding == binding);
+        if binding.generation == 0
+            || (!cleanup
+                && !self
+                    .processes
+                    .supports_guard(&self.rules, binding.group, id))
+        {
+            return Err(Error::UnknownOwner);
+        }
+        let state = self.routes.get_mut(&id).ok_or(Error::UnknownRoute)?;
+        if !self.guards.contains_key(&id)
+            && (state.instance.generation != 0
+                || state.intent != Intent::Stopped
+                || state.needs_cleanup())
+        {
+            return Err(Error::WrongState);
+        }
+        let guards = self.guards.entry(id).or_default();
+        guards.plan(state, binding, operation)?;
+        guards.dispatch(state, &mut self.version, self.now)
     }
 
     pub fn recover(&mut self, id: RouteId) -> Result<(), Error> {
@@ -222,6 +283,11 @@ impl Coordinator {
             Action::Connect(r) | Action::Stop(r) | Action::AllowDirect(r, ..) => Some(r),
             _ => None,
         };
+        if let Some(id) = route {
+            if self.guards.contains_key(&id) && !matches!(action, Action::Stop(_)) {
+                return Err(Error::Unsupported);
+            }
+        }
         self.accept(id, expected, route)?;
         if self.version.revision == u128::MAX {
             return match action {
@@ -273,7 +339,13 @@ impl Coordinator {
     }
 
     fn swap(&mut self, rules: Arc<policy::Rules>, changed: BTreeSet<RouteId>) -> Result<(), Error> {
-        if self.routes.values().any(State::needs_cleanup) {
+        if self.routes.iter().any(|(id, state)| {
+            if self.guards.contains_key(id) {
+                changed.contains(id)
+            } else {
+                state.needs_cleanup()
+            }
+        }) {
             return Err(Error::WrongState);
         }
         let next = self
@@ -373,6 +445,10 @@ impl Coordinator {
         self.now = to;
         let mut result = Ok(());
         for s in self.routes.values_mut() {
+            if let Some(guards) = self.guards.get_mut(&s.instance.route) {
+                guards.expire(s, &mut self.version, to);
+                continue;
+            }
             let before = (s.work, s.recovery, s.valid_until);
             s.expire(to);
             if before != (s.work, s.recovery, s.valid_until) {
@@ -403,6 +479,10 @@ impl Coordinator {
     /// Stop remains available when the caller cannot allocate another command ID.
     pub fn revoke(&mut self, id: RouteId) -> Result<(), Error> {
         let state = self.routes.get_mut(&id).ok_or(Error::UnknownRoute)?;
+        if let Some(guards) = self.guards.get_mut(&id) {
+            guards.revoke_all(state)?;
+            return guards.dispatch(state, &mut self.version, self.now);
+        }
         if state.stopping() {
             return Ok(());
         }
@@ -417,7 +497,10 @@ impl Coordinator {
         let mut result = Ok(());
         for state in self.routes.values_mut() {
             result = result.and(
-                if state.needs_cleanup() && state.intent != Intent::Connected {
+                if let Some(guards) = self.guards.get_mut(&state.instance.route) {
+                    guards.recheck(state);
+                    guards.dispatch(state, &mut self.version, self.now)
+                } else if state.needs_cleanup() && state.intent != Intent::Connected {
                     state.stop(None, self.now)
                 } else {
                     state.recheck(self.now)

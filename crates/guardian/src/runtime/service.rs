@@ -110,7 +110,10 @@ impl Service {
         }
         Shared::tick(&mut c, now);
         for state in c.routes.values_mut() {
-            let result = if state.grant_pending_or_active() {
+            let result = if let Some(guards) = c.guards.get_mut(&state.instance.route) {
+                guards.recheck(state);
+                guards.dispatch(state, &mut c.version, now)
+            } else if state.grant_pending_or_active() {
                 Coordinator::invalidate_commands(&mut c.version, state);
                 state.stop(None, now)
             } else if state.work.is_none()
@@ -143,15 +146,19 @@ impl Service {
             service.threads.push(
                 thread::Builder::new()
                     .spawn(move || {
+                        // An unrelated response leaves the current work pending
+                        // until timeout. Never repeat its effect on every poll.
+                        let mut last = None;
                         while !shared.closing.load(Ordering::Acquire) {
                             let work = match shared.lock() {
                                 Ok(c) => c.state(id).ok().and_then(|s| s.work),
                                 Err(_) => break,
                             };
-                            let Some(work) = work else {
+                            let Some(work) = work.filter(|w| Some(*w) != last) else {
                                 thread::park_timeout(POLL);
                                 continue;
                             };
+                            last = Some(work);
                             let ctx = Context {
                                 shared: &shared,
                                 work,
@@ -219,6 +226,23 @@ impl Service {
 
     pub fn version(&self) -> Result<Version, Error> {
         Ok(self.shared.lock()?.version())
+    }
+    pub fn register(&self, id: ProcessId, app: App, origin: Origin) -> Result<(), Error> {
+        self.shared.lock()?.register(id, app, origin)
+    }
+    pub fn exit(&self, id: ProcessId) -> Result<(), Error> {
+        self.shared.lock()?.exit(id)
+    }
+    pub fn guard(&self, id: RouteId, group: Group) -> Result<Option<GuardStatus>, Error> {
+        self.shared.lock()?.guard(id, group)
+    }
+    pub fn request_guard(
+        &self,
+        id: RouteId,
+        binding: Binding,
+        operation: Operation,
+    ) -> Result<(), Error> {
+        self.shared.lock()?.request_guard(id, binding, operation)
     }
     pub fn revoke(&self, id: RouteId) -> Result<(), Error> {
         self.shared.lock()?.revoke(id)

@@ -106,6 +106,7 @@ const OPS: [Operation; 9] = [
     Operation::CloseDirect,
 ];
 fn work_frame(w: Work) -> [u128; 9] {
+    assert!(w.binding.is_none(), "transport-only test protocol");
     let target = w.target.unwrap_or(Resource {
         instance: w.instance,
         kind: Kind::Engine,
@@ -138,6 +139,7 @@ fn work_from(frame: [u128; 9], route: RouteId) -> Work {
         kind: kind(k),
     });
     Work {
+        binding: None,
         instance: instance(session, route, generation),
         operation,
         target,
