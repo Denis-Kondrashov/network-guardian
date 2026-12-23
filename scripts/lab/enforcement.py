@@ -13,13 +13,13 @@ import storage
 HERE = Path(__file__).parent
 
 
-def build():
+def build(source="probe.c"):
     binaries = {}
     with tempfile.TemporaryDirectory() as tmp:
         for role in app_plan.PROGRAMS:
             path = Path(tmp) / role
             subprocess.run(["cc", "-std=c11", "-D_GNU_SOURCE", "-O2", "-Wall", "-Wextra",
-                            "-Werror", f'-DPROGRAM="{role}"', HERE / "probe.c", "-o", path],
+                            "-Werror", f'-DPROGRAM="{role}"', HERE / source, "-o", path],
                            check=True, timeout=15)
             binaries[role] = [base64.b64encode(path.read_bytes()).decode(), storage.digest(path)]
     return binaries
@@ -29,7 +29,8 @@ def bundle_for(session, binaries, minimal):
     def bundle(name, vm, fault):
         plan = [] if fault else list(app_plan.plan(name, minimal))
         extra = (f"SESSION={session!r}\nBINARIES={binaries!r}\nPLAN={plan!r}\nMINIMAL={minimal}\n"
-                 + (HERE / "app_armor.py").read_text() + "\n" + (HERE / "app_guest.py").read_text())
+                 + (HERE / "app_armor.py").read_text() + "\n" + (HERE / "probe_identity.py").read_text()
+                 + (HERE / "app_guest.py").read_text())
         return observe.controller(name, vm, fault, extra=extra,
                                   receiver=f"ENDPOINTS={app_plan.endpoints(minimal)!r}\n")
     return bundle

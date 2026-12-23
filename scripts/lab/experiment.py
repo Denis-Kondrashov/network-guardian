@@ -190,7 +190,10 @@ def collect(tx, rx, right, table, workload):
             print("armed", flush=True)
             input()
             raise RuntimeError("unexpected fault acknowledgement")
-        steps = workload(tx, table, receiver, capture)
+        if getattr(workload, "live_log", False):
+            steps = workload(tx, table, receiver, capture, log)
+        else:
+            steps = workload(tx, table, receiver, capture)
         require(not call("ip", "netns", "pids", tx), "sender still active")
         # A grace period alone cannot prove completion. Replay also checks TCP closure.
         time.sleep(0.35)

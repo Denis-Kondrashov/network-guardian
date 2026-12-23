@@ -13,7 +13,7 @@ from protocol import ADDRESSES, MGMT, cases
 from storage import require
 
 
-def packets(raw, times=None):
+def packets(raw, times=None, sequences=None):
     order = {b"\xd4\xc3\xb2\xa1": "<", b"\xa1\xb2\xc3\xd4": ">"}.get(raw[:4])
     require(order and len(raw) > 24, "Empty or unknown PCAP")
     major, minor, _, _, snap, link = struct.unpack_from(order + "HHIIII", raw, 4)
@@ -27,11 +27,11 @@ def packets(raw, times=None):
                 "Incomplete PCAP frame")
         if times is not None:
             times.append(seconds * 1000000 + us)
-        yield decode(raw[pos:pos + size])
+        yield decode(raw[pos:pos + size], sequences)
         pos += size
 
 
-def decode(frame):
+def decode(frame, sequences=None):
     eth = frame[12:14]
     ip = frame[14:]
     if eth == b"\x08\x06":
@@ -60,6 +60,8 @@ def decode(frame):
     if proto == 6:
         start = (transport[12] >> 4) * 4
         require(20 <= start <= len(transport), "Invalid TCP offset")
+        if sequences is not None:
+            sequences.append(struct.unpack_from("!II", transport, 4))
         return (src, dst, sport, dport, "tcp", transport[13], transport[start:])
     require(len(transport) == int.from_bytes(transport[4:6], "big"), "Invalid UDP size")
     return (src, dst, sport, dport, "udp", 0, transport[8:])

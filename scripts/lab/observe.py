@@ -152,11 +152,11 @@ print("{tag}", start, time.time_ns() // 1000)'""", timeout=8)
     return [phase, int(before), int(after)]
 
 
-def controller(run, identity, fault=None, *, extra="", receiver=""):
+def controller(run, identity, fault=None, *, extra="", receiver="", worker_source=None):
     """Bundle the shared guest harness. Guest sources are never executed here."""
     folder = Path(__file__).parent
     protocol = (folder / "protocol.py").read_text()
-    worker = protocol + "\n" + receiver + (folder / "worker.py").read_text()
+    worker = protocol + "\n" + receiver + (worker_source or (folder / "worker.py").read_text())
     return (f"RUN={run!r}\nIDENTITY={identity!r}\nWORKER={worker!r}\nFAULT={fault!r}\n"
             + protocol + "\n" + (folder / "experiment.py").read_text() + "\n"
             + (extra or "main()"))

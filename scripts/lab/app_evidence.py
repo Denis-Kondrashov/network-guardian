@@ -174,7 +174,7 @@ def check_task(run, spec, index, event, batch):
     return pid
 
 
-def check_policy(run, batch, plan):
+def check_inventory(batch):
     files = batch["files"]
     require(type(batch["net"]) is int and batch["net"] > 0, "Invalid namespace")
     require(set(files) == {"protected", "control"} and files["protected"]["ino"] != files["control"]["ino"]
@@ -186,6 +186,11 @@ def check_policy(run, batch, plan):
                 and info["ino"] > 0 and info["uid"] == 0 and info["mode"] == 0o555
                 and re.fullmatch(r"[0-9a-f]{64}", info["sha"])
                 and info["path"] == f"{folder}/ng-{role}-probe", "Untrusted probe")
+    return folder
+
+
+def check_policy(run, batch, plan):
+    folder = check_inventory(batch)
     require(batch["states"] == [([] if s["mode"] in ("before", "after", "leak")
                                  else [f"ng-{run} (enforce)"]) for s in plan[::2]], "Policy state")
     # Pin the full experimental contract independently of the guest adapter.
