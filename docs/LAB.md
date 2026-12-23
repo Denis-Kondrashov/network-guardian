@@ -235,3 +235,20 @@ python3 -B scripts/lab/app_evidence.py "$app" --require-zero
 В архиве enforcement версии 3 новые поля находятся внутри тех же JSON. Нужны Linux x86_64 с pidfd, CLOCK_REALTIME_COARSE и strace с %network. Во время опыта чтение NETLINK_AUDIT подтверждает отказ до выдачи следующего разрешения продолжить тест. Задержка получения ожидаемого события свыше секунды исключает приёмку. Значения marker_offsets_us характеризуют разные часы и не служат оценкой сетевой задержки. Observe сохраняет формат версии 2.
 
 Для независимого повтора используйте [команды выше](#enforcement) с ID из [отчёта приёмки](AUDIT-STAGE-2.1B-REVIEW.md). Оригиналы оставляйте неизменными. Приватные архивы накапливаются под logs, проверяйте объём перед каждой серией. При коде 1 сохраните причину и статус VM, при коде 2 проверьте точный поток и режим анализа.
+
+<a id="revocation"></a>
+## 2.1C · живые соединения
+
+После [проверки обёртки](#local-env) и загрузки окружения как в [2.1B](#enforcement) из проверенного клона на выключенной VM выполните следующие команды. При системном QEMU точка входа — scripts/lab/lab revocation-test. Дополнительно используются гостевые unshare с собственным procfs, SO_COOKIE и SHA-256 профиля в securityfs. Ограничения QEMU, диска и захватов прежние.
+
+```bash
+guardian_lab_verified status
+"${ng_lab_command[@]}" scripts/lab/lab revocation-test
+guardian_lab_verified status
+run=3793871aab3d410e8ebb33a8bd63701c
+python3 -B scripts/lab/rev_evidence.py "$run"
+python3 -B scripts/lab/rev_evidence.py "$run" --require-zero
+python3 -B scripts/lab/rev_mutations.py "$run"
+```
+
+Замените ID для нового опыта. Код 0 первой проверки подтверждает измерение, читайте properties и resource_revocation. Код 2 при строгой проверке учитывает нарушение и разрешённую CANARY. Код 1 исключает приёмку. В logs сохраняются планы, два отчёта и захвата veth, управление, маркеры, суммы и сводка. Гостевые файлы на хосте не запускать. [Отчёт](AUDIT-STAGE-2.1C.md).

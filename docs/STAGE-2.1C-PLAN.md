@@ -1,6 +1,6 @@
 # План 2.1C · передача через уже открытые сокеты
 
-**Только проект следующего опыта. Реализация и испытания 2.1C не начаты.** [Приёмка 2.1B](AUDIT-STAGE-2.1B-REVIEW.md) · [лаборатория](LAB.md#enforcement) · [Failover](FAILOVER-DESIGN.md).
+**Исходный план.** [Фактическое покрытие и ограничения](AUDIT-STAGE-2.1C.md). [Приёмка 2.1B](AUDIT-STAGE-2.1B-REVIEW.md) · [лаборатория](LAB.md#enforcement) · [Failover](FAILOVER-DESIGN.md).
 
 ## Вопрос и граница
 
