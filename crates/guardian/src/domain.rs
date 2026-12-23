@@ -25,6 +25,13 @@ pub struct Instance {
     pub generation: u64,
 }
 
+impl Instance {
+    /// Compare control sessions without exposing the opaque session value.
+    pub fn same_session(self, other: Self) -> bool {
+        self.session == other.session
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum App {
     Chrome,
@@ -44,6 +51,13 @@ pub struct ProcessId {
     pub pid: u32,
     pub launch: u64,
     pub generation: u64,
+}
+
+impl ProcessId {
+    /// Structural validity alone cannot establish process membership.
+    pub fn is_valid(self) -> bool {
+        self.pid != 0 && self.launch != 0 && self.generation != 0
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Initial offline test suite, for the dependency-free local simulator only.
+# Offline workspace checks, local TCP fixtures and the simulator.
 set -euo pipefail
 cd -- "$(dirname -- "$0")/.."
 if [[ ! -f Cargo.toml || ! -f Cargo.lock ]]; then
@@ -16,6 +16,19 @@ export CARGO_NET_OFFLINE=true
 set -x
 cargo metadata --format-version 1 --locked --offline > /dev/null
 cargo tree --workspace --all-features --locked --offline
+# Check every target and include build and test dependencies. Compare the
+# resolved local packages, allowing their versions to change independently.
+graph=$(cargo tree --workspace --all-features --locked --offline --target all \
+  --edges normal,build,dev --no-dedupe --prefix depth --format '{p}')
+root=$(pwd -P)
+mapfile -t nodes <<< "${graph//$'\n\n'/$'\n'}"
+if [[ ${#nodes[@]} != 3 ||
+      ${nodes[0]} != "0guardian v"*\ "($root/crates/guardian)" ||
+      ${nodes[1]} != "0guardian-linux v"*\ "($root/crates/guardian-linux)" ||
+      ${nodes[2]} != "1${nodes[0]#0}" ]]; then
+  echo 'Ожидаются только локальные пакеты guardian-linux → guardian без других зависимостей.' >&2
+  exit 1
+fi
 cargo fmt --all -- --check
 cargo check --workspace --all-targets --all-features --locked --offline
 cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings

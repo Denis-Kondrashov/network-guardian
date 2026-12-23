@@ -227,7 +227,7 @@ impl Processes {
     }
 
     pub fn register(&mut self, id: ProcessId, app: App, origin: Origin) -> Result<(), Error> {
-        if id.pid == 0 || id.launch == 0 || id.generation == 0 {
+        if !id.is_valid() {
             return Err(Error::InvalidProcess);
         }
         let changed = self
@@ -278,7 +278,7 @@ impl Processes {
     }
 
     pub fn exit(&mut self, id: ProcessId) -> Result<(), Error> {
-        if id.pid == 0 || id.launch == 0 || id.generation == 0 {
+        if !id.is_valid() {
             return Err(Error::InvalidProcess);
         }
         let h = self.slot(id.pid)?;

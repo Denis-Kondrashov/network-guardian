@@ -1,5 +1,7 @@
 # Network Guardian · передача проекта и продолжение разработки
 
+**23 декабря 2026 · 2.2A.2**. В `feature/linux-guard` от `c5bf43a` добавлен [реестр ресурсов guardian-linux](docs/LINUX-RESOURCE-INVENTORY.md). [154 теста](docs/TESTS.md#linux-inventory) прошли в трёх режимах. Продуктовый код проверяет переданные сведения в памяти. Наблюдатель и системный исполнитель отсутствуют. Ограничение Guard для активного транспорта сохранено.
+
 **23 декабря 2026 · 2.2A.1**. В локальной `feature/linux-guard` от `0e45208` завершены [общие контракты Guard](docs/GUARD-CONTRACTS.md). [132 Rust-теста](docs/TESTS.md#guard-contracts) прошли в трёх режимах. Системная защита, платформенный адаптер и Failover не реализованы. [Следующий компонент](docs/NEXT-STEPS.md) требует отдельного задания.
 
 **23 декабря 2026 года · [исследование 2.1C](docs/AUDIT-STAGE-2.1C.md)**. Локальная feature/linux-access-revocation от dc05325. Измерение VALID, отзыв общего ресурса VIOLATION. Прежние ссылки работают у контроля. VM выключена. [Команды](docs/LAB.md#revocation). Следующий шаг по отдельному заданию — независимый запрет старого пути.
@@ -50,7 +52,7 @@ Network Guardian — локальный настольный клиент для
 
 ### 2.1. Что исполняется сегодня
 
-Один Cargo workspace с `resolver = "2"` и общим `Cargo.lock` формата 4. В нём один пакет `guardian 0.1.0`, edition 2021, `unsafe_code = "forbid"`. Библиотека, CLI `ng-sim`, тесты и два измерителя используют стандартную библиотеку. Все состояния модели находятся в памяти. Нет установленного демона или базы данных.
+Один Cargo workspace с `resolver = "2"` и общим `Cargo.lock` формата 4. В нём два пакета 0.1.0 на Rust 2021 с `publish = false` и `unsafe_code = "forbid"`. Библиотека `guardian-linux` зависит от `guardian`. Только общее ядро используется в симуляторе. Библиотека, CLI `ng-sim`, тесты и два измерителя используют стандартную библиотеку. Все состояния модели находятся в памяти. Нет установленного демона или базы данных.
 
 ```text
 ng-sim demo → scenario::issue → Coordinator::command → State конкретного RouteId
@@ -588,7 +590,7 @@ cargo run --release --locked --offline --example shapes -- unique 2000
 
 Готовое первое сообщение для продолжения без сетевых действий.
 
-> Проверь текущую ветку и историю от 0e45208. Этап 2.2A.1 в feature/linux-guard ограничен общими контрактами Rust. Прочитай AGENTS.md, HANDOVER.md, STATUS, GUARD-CONTRACTS, TESTS и NEXT-STEPS. Сохраняй ограничения 2.1C и независимость маршрутов. Следуй актуальному заданию владельца.
+> Проверь текущую ветку и историю от c5bf43a. Этап 2.2A.2 в feature/linux-guard добавил библиотечный реестр ресурсов. Прочитай AGENTS.md, HANDOVER.md, STATUS, GUARD-CONTRACTS, LINUX-RESOURCE-INVENTORY, TESTS и NEXT-STEPS. Сохраняй ограничения 2.1C и независимость маршрутов. Следуй актуальному заданию владельца.
 
 <a id="index"></a>
 ## 12. Индекс документации и материалов переноса
@@ -605,6 +607,7 @@ cargo run --release --locked --offline --example shapes -- unique 2000
 | [FIRST-RUN.ru.md](FIRST-RUN.ru.md) | История первоначального архива, установка и создание с нуля. Для нового клона использовать § 9. | Git |
 | [START-CODEX.ru.md](START-CODEX.ru.md) | Исходное ТЗ, критерии, ограничения и этапы 1–7. Требования к продукту сохраняются. Команды первичной инициализации уже выполнены. | Git |
 | [docs/STATUS.md](docs/STATUS.md) | Текущий статус проекта и границы проверок. | Git |
+| [docs/LINUX-RESOURCE-INVENTORY.md](docs/LINUX-RESOURCE-INVENTORY.md) и [crates/guardian-linux](crates/guardian-linux/) | Реестр 2.2A.2, владение, сверка и границы доказательств. | Git |
 | [docs/GUARD-CONTRACTS.md](docs/GUARD-CONTRACTS.md) | Контракты и переходы 2.2A.1, требования к будущему адаптеру. | Git |
 | [docs/AUDIT-LAB-ACCEPTANCE.md](docs/AUDIT-LAB-ACCEPTANCE.md) | Дефекты, исправления, регрессии, архивы и границы приёмки 2.1A. | Git |
 | [docs/AUDIT-PORTABILITY-2.1A.1.md](docs/AUDIT-PORTABILITY-2.1A.1.md) | Перенос, вложенный KVM, сравнение двух стендов и ограничения измерений. | Git |

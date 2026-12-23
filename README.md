@@ -1,4 +1,4 @@
-# Network Guardian · модель 1.1 и лаборатория 2.1C
+# Network Guardian · модель, реестр Linux и лаборатория
 
 **СИМУЛЯЦИЯ · Сетевая защита ОС не активирована**
 
@@ -6,6 +6,7 @@
 
 Проверенная база — `main`. Начните с [передачи проекта](HANDOVER.md#agent) и [статуса](docs/STATUS.md). В локальной ветке `feature/linux-app-enforcement` проверен [запрет новых IP-сокетов при запуске двух лабораторных ELF](docs/AUDIT-STAGE-2.1B.md). [Запуск](docs/LAB.md#enforcement). [Независимая приёмка](docs/AUDIT-STAGE-2.1B-REVIEW.md) выполнена в локальной ветке `review/linux-app-enforcement`. [2.1C](docs/AUDIT-STAGE-2.1C.md) показал сохранение доступа у другого держателя сокета. [Failover](docs/FAILOVER-DESIGN.md) остаётся проектом.
 
+- [Контракты Guard](docs/GUARD-CONTRACTS.md) и [реестр guardian-linux](docs/LINUX-RESOURCE-INVENTORY.md) проверяют переданные наблюдения. Системный исполнитель пока не подключён.
 - [Воспроизведение на втором компьютере](docs/AUDIT-PORTABILITY-2.1A.1.md) и [поиск локального окружения](docs/LAB.md#local-env)
 
 - [Аудит лаборатории](docs/AUDIT-LAB-ACCEPTANCE.md) и [решения](docs/decisions-0.2.ru.md)
