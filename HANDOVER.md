@@ -1,5 +1,7 @@
 # Network Guardian · передача проекта и продолжение разработки
 
+**23 декабря 2026 · 2.2A.3**. В `feature/linux-guard` по `1ba537e` опубликована 2.2A.2. Локально добавлены [наблюдатель и ng-linux](docs/LINUX-RESOURCE-OBSERVER.md). [171 тест](docs/TESTS.md#linux-observer) прошёл в трёх режимах. Реальны собственные Child, их PID и статусы. Группы и операции демонстрации заданы локально. Установки сетевой политики нет.
+
 **23 декабря 2026 · 2.2A.2**. В `feature/linux-guard` от `c5bf43a` добавлен [реестр ресурсов guardian-linux](docs/LINUX-RESOURCE-INVENTORY.md). [154 теста](docs/TESTS.md#linux-inventory) прошли в трёх режимах. Продуктовый код проверяет переданные сведения в памяти. Наблюдатель и системный исполнитель отсутствуют. Ограничение Guard для активного транспорта сохранено.
 
 **23 декабря 2026 · 2.2A.1**. В локальной `feature/linux-guard` от `0e45208` завершены [общие контракты Guard](docs/GUARD-CONTRACTS.md). [132 Rust-теста](docs/TESTS.md#guard-contracts) прошли в трёх режимах. Системная защита, платформенный адаптер и Failover не реализованы. [Следующий компонент](docs/NEXT-STEPS.md) требует отдельного задания.
@@ -52,7 +54,7 @@ Network Guardian — локальный настольный клиент для
 
 ### 2.1. Что исполняется сегодня
 
-Один Cargo workspace с `resolver = "2"` и общим `Cargo.lock` формата 4. В нём два пакета 0.1.0 на Rust 2021 с `publish = false` и `unsafe_code = "forbid"`. Библиотека `guardian-linux` зависит от `guardian`. Только общее ядро используется в симуляторе. Библиотека, CLI `ng-sim`, тесты и два измерителя используют стандартную библиотеку. Все состояния модели находятся в памяти. Нет установленного демона или базы данных.
+Один Cargo workspace с `resolver = "2"` и общим `Cargo.lock` формата 4. В нём два пакета 0.1.0 на Rust 2021 с `publish = false` и `unsafe_code = "forbid"`. Библиотека `guardian-linux` зависит от `guardian`. Только общее ядро используется в симуляторе. Библиотеки, CLI `ng-sim` и `ng-linux`, тесты и два измерителя используют стандартную библиотеку. Все состояния модели находятся в памяти. Нет установленного демона или базы данных.
 
 ```text
 ng-sim demo → scenario::issue → Coordinator::command → State конкретного RouteId
@@ -501,6 +503,7 @@ cargo metadata --format-version 1 --locked --offline
 cargo tree --workspace --all-features --locked --offline
 cargo build --workspace --all-features --locked --offline
 cargo run --locked --offline --bin ng-sim -- demo
+cargo run --locked --offline --bin ng-linux -- demo
 ```
 
 Целевые проверки и полный цикл. Каждую ошибку разобрать перед тем, как считать результат успешным.
@@ -590,7 +593,7 @@ cargo run --release --locked --offline --example shapes -- unique 2000
 
 Готовое первое сообщение для продолжения без сетевых действий.
 
-> Проверь текущую ветку и историю от c5bf43a. Этап 2.2A.2 в feature/linux-guard добавил библиотечный реестр ресурсов. Прочитай AGENTS.md, HANDOVER.md, STATUS, GUARD-CONTRACTS, LINUX-RESOURCE-INVENTORY, TESTS и NEXT-STEPS. Сохраняй ограничения 2.1C и независимость маршрутов. Следуй актуальному заданию владельца.
+> Проверь текущую ветку и историю от 1ba537e. Этап 2.2A.3 в feature/linux-guard добавил наблюдатель собственных процессов и ng-linux. Прочитай AGENTS.md, HANDOVER.md, STATUS, GUARD-CONTRACTS, LINUX-RESOURCE-INVENTORY, LINUX-RESOURCE-OBSERVER, TESTS и NEXT-STEPS. Сохраняй ограничения 2.1C и независимость маршрутов. Следуй актуальному заданию владельца.
 
 <a id="index"></a>
 ## 12. Индекс документации и материалов переноса

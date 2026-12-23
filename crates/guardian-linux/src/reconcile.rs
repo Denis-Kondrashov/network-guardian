@@ -125,7 +125,7 @@ impl ResourceInventory {
         let Some(work) = r.work else {
             return Plan::unresolved(Recheck);
         };
-        if r.lifecycle != Lifecycle::Pending || self.superseded(work) {
+        if r.lifecycle != Lifecycle::Pending || self.superseded(r.kind, work) {
             return Plan::unresolved(Stale);
         }
         if work != obs.work {

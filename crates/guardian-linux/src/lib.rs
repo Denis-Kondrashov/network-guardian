@@ -1,12 +1,16 @@
-//! Linux resource accounting for Network Guardian. No system effects.
+//! Linux resource accounting and observation of owned engine children.
 //! A registry is local to one control session. It consumes attributed
 //! observations and never interprets a successful command as a readback.
 mod identity;
 mod inventory;
+mod observer;
 mod ownership;
+mod process;
 mod reconcile;
 
 pub use identity::*;
 pub use inventory::*;
+pub use observer::*;
 pub use ownership::*;
+pub use process::*;
 pub use reconcile::*;

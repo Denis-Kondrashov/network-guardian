@@ -9,6 +9,13 @@ use guardian::{
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct ResourceId(pub(crate) u64);
 
+impl ResourceId {
+    /// Local serial for diagnostics. It cannot identify a process on its own.
+    pub fn get(self) -> u64 {
+        self.0
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ResourceKind {
     Route(Kind),

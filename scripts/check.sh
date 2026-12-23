@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Offline workspace checks, local TCP fixtures and the simulator.
+# Offline workspace checks, local TCP fixtures, simulator and managed Linux processes.
 set -euo pipefail
 cd -- "$(dirname -- "$0")/.."
 if [[ ! -f Cargo.toml || ! -f Cargo.lock ]]; then
@@ -39,3 +39,4 @@ for round in {1..10}; do
   timeout 100s cargo test --locked --offline --test process_isolation --quiet -- --test-threads=2 --nocapture
 done
 cargo run --locked --offline --bin ng-sim -- demo
+timeout 20s cargo run --locked --offline --bin ng-linux -- demo

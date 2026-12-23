@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use crate::{Ownership, Presence, ResourceId, ResourceKind, ResourceOwner, Source};
 use guardian::{
@@ -53,6 +56,8 @@ pub struct ResourceRecord {
     pub source: Option<Source>,
     pub guard: Option<GuardEvidence>,
     pub debt: bool,
+    // Shared with exactly one ManagedEngine. Equality of PIDs alone is insufficient.
+    pub(crate) launch: Option<Arc<u32>>,
     pub(crate) users: BTreeMap<Group, Binding>,
 }
 
@@ -275,6 +280,7 @@ impl ResourceInventory {
                 source: None,
                 guard: None,
                 debt: false,
+                launch: None,
                 users: BTreeMap::new(),
             },
         );
@@ -393,7 +399,15 @@ impl ResourceInventory {
 
     // One binding may have many resources. A new group operation
     // supersedes unprocessed readbacks for all of them, but not its peers.
-    pub(crate) fn superseded(&self, work: Work) -> bool {
+    pub(crate) fn superseded(&self, kind: ResourceKind, work: Work) -> bool {
+        // A delayed exit can arrive while the previous Stop is still pending.
+        // Cleanup then needs fresh work issued by the current generation.
+        if kind == ResourceKind::Route(Kind::Engine) {
+            return self
+                .latest
+                .get(&work.instance.route)
+                .is_some_and(|latest| latest.instance.generation > work.instance.generation);
+        }
         work.binding.is_some_and(|binding| {
             self.groups
                 .get(&binding.group)
