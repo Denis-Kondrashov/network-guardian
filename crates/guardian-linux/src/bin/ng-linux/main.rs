@@ -1,5 +1,6 @@
 mod demo;
 mod output;
+mod supervise;
 
 use std::{
     io::{self, IsTerminal, Read, Write},
@@ -7,7 +8,7 @@ use std::{
 };
 
 const HELP: &str = "ng-linux — наблюдение за собственными процессами Engine
-Использование: ng-linux demo [--json] | --help | --version
+Использование: ng-linux demo [--json] | supervise [--json] | --help | --version
 Демо запускает собственные дочерние процессы без сети. Сетевая защита не активируется.";
 
 // No arguments, network, output or descendants. Closing the parent's
@@ -32,7 +33,20 @@ fn main() -> ExitCode {
         (Some("demo"), Some(flag), None) if flag == "--json" => {
             demo::run(executable, &mut out, true)
         }
+        (Some("supervise"), None, None) => supervise::run(executable, &mut out, false),
+        (Some("supervise"), Some(flag), None) if flag == "--json" => {
+            supervise::run(executable, &mut out, true)
+        }
         (Some("__engine"), None, None) => worker(),
+        (Some("__engine-fail"), None, None) => {
+            // Keep EOF cancellation available even before the planned fault.
+            std::thread::Builder::new()
+                .spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    std::process::exit(17);
+                })
+                .and_then(|_| worker())
+        }
         _ => {
             let _ = writeln!(io::stderr(), "Неверные аргументы. {HELP}");
             return ExitCode::from(2);

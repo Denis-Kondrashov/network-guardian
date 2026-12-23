@@ -1,5 +1,7 @@
 # Network Guardian · передача проекта и продолжение разработки
 
+**23 декабря 2026 · 2.2A.4**. Локальная ветка `feature/linux-guard` от `5bb7a21`. [Supervisor](docs/LINUX-ENGINE-SUPERVISOR.md) автоматически обнаруживает завершение собственного Engine и восстанавливает его по таймеру Route Runtime. [196 тестов](docs/TESTS.md#linux-supervisor) прошли в трёх режимах. Команда `ng-linux supervise --json` выдаёт JSON Lines. Сетевых подтверждений и восстановления после перезапуска всей программы нет.
+
 **23 декабря 2026 · 2.2A.3**. В `feature/linux-guard` по `1ba537e` опубликована 2.2A.2. Локально добавлены [наблюдатель и ng-linux](docs/LINUX-RESOURCE-OBSERVER.md). [171 тест](docs/TESTS.md#linux-observer) прошёл в трёх режимах. Реальны собственные Child, их PID и статусы. Группы и операции демонстрации заданы локально. Установки сетевой политики нет.
 
 **23 декабря 2026 · 2.2A.2**. В `feature/linux-guard` от `c5bf43a` добавлен [реестр ресурсов guardian-linux](docs/LINUX-RESOURCE-INVENTORY.md). [154 теста](docs/TESTS.md#linux-inventory) прошли в трёх режимах. Продуктовый код проверяет переданные сведения в памяти. Наблюдатель и системный исполнитель отсутствуют. Ограничение Guard для активного транспорта сохранено.
@@ -504,6 +506,7 @@ cargo tree --workspace --all-features --locked --offline
 cargo build --workspace --all-features --locked --offline
 cargo run --locked --offline --bin ng-sim -- demo
 cargo run --locked --offline --bin ng-linux -- demo
+cargo run --locked --offline --bin ng-linux -- supervise
 ```
 
 Целевые проверки и полный цикл. Каждую ошибку разобрать перед тем, как считать результат успешным.
@@ -593,7 +596,7 @@ cargo run --release --locked --offline --example shapes -- unique 2000
 
 Готовое первое сообщение для продолжения без сетевых действий.
 
-> Проверь текущую ветку и историю от 1ba537e. Этап 2.2A.3 в feature/linux-guard добавил наблюдатель собственных процессов и ng-linux. Прочитай AGENTS.md, HANDOVER.md, STATUS, GUARD-CONTRACTS, LINUX-RESOURCE-INVENTORY, LINUX-RESOURCE-OBSERVER, TESTS и NEXT-STEPS. Сохраняй ограничения 2.1C и независимость маршрутов. Следуй актуальному заданию владельца.
+> Проверь текущую ветку и историю от 5bb7a21. Этап 2.2A.4 в feature/linux-guard добавил автоматическое восстановление собственных Engine. Прочитай AGENTS.md, HANDOVER.md, STATUS, GUARD-CONTRACTS, LINUX-RESOURCE-INVENTORY, LINUX-RESOURCE-OBSERVER, LINUX-ENGINE-SUPERVISOR, TESTS и NEXT-STEPS. Сохраняй ограничения 2.1C и независимость маршрутов. Следуй актуальному заданию владельца.
 
 <a id="index"></a>
 ## 12. Индекс документации и материалов переноса
@@ -610,6 +613,7 @@ cargo run --release --locked --offline --example shapes -- unique 2000
 | [FIRST-RUN.ru.md](FIRST-RUN.ru.md) | История первоначального архива, установка и создание с нуля. Для нового клона использовать § 9. | Git |
 | [START-CODEX.ru.md](START-CODEX.ru.md) | Исходное ТЗ, критерии, ограничения и этапы 1–7. Требования к продукту сохраняются. Команды первичной инициализации уже выполнены. | Git |
 | [docs/STATUS.md](docs/STATUS.md) | Текущий статус проекта и границы проверок. | Git |
+| [docs/LINUX-ENGINE-SUPERVISOR.md](docs/LINUX-ENGINE-SUPERVISOR.md) | События и автоматическое восстановление собственных процессов. | Git |
 | [docs/LINUX-RESOURCE-INVENTORY.md](docs/LINUX-RESOURCE-INVENTORY.md) и [crates/guardian-linux](crates/guardian-linux/) | Реестр 2.2A.2, владение, сверка и границы доказательств. | Git |
 | [docs/GUARD-CONTRACTS.md](docs/GUARD-CONTRACTS.md) | Контракты и переходы 2.2A.1, требования к будущему адаптеру. | Git |
 | [docs/AUDIT-LAB-ACCEPTANCE.md](docs/AUDIT-LAB-ACCEPTANCE.md) | Дефекты, исправления, регрессии, архивы и границы приёмки 2.1A. | Git |

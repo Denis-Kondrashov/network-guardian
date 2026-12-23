@@ -72,31 +72,59 @@ impl ManagedEngine {
         if record.launch.is_some() {
             return Err(Registry(RegistryError::InUse));
         }
-        let record = inventory
-            .records
-            .get_mut(&id)
-            .ok_or(Registry(RegistryError::UnknownResource))?;
-        let child = match command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
+        let engine = match Self::launch(id, owner, command, Stdio::null()) {
             Ok(child) => child,
             Err(error) => {
                 inventory.mark_lost(id, work).map_err(Registry)?;
                 return Err(LaunchError::Spawn(error));
             }
         };
-        let launch = Arc::new(child.id());
-        record.launch = Some(Arc::clone(&launch));
+        engine.bind(inventory, work).map_err(Registry)?;
+        Ok(engine)
+    }
+
+    // The supervisor executes only the spawn on a worker, outside the
+    // dispatcher. The returned Child is always owned, even on cancellation.
+    pub(crate) fn launch(
+        id: ResourceId,
+        owner: ResourceOwner,
+        command: &mut Command,
+        stdout: Stdio,
+    ) -> io::Result<Self> {
+        let child = command
+            .stdin(Stdio::piped())
+            .stdout(stdout)
+            .stderr(Stdio::null())
+            .spawn()?;
         Ok(Self {
+            launch: Arc::new(child.id()),
             child,
             id,
             owner,
-            launch,
             start_ticks: None,
         })
+    }
+
+    pub(crate) fn bind(
+        &self,
+        inventory: &mut ResourceInventory,
+        work: Work,
+    ) -> Result<(), RegistryError> {
+        let record = inventory
+            .records
+            .get_mut(&self.id)
+            .ok_or(RegistryError::UnknownResource)?;
+        if record.owner != self.owner
+            || record.work != Some(work)
+            || record.lifecycle != Lifecycle::Pending
+            || work.operation != Operation::Start
+            || record.kind != ResourceKind::Route(Kind::Engine)
+            || record.launch.is_some()
+        {
+            return Err(RegistryError::IdentityConflict);
+        }
+        record.launch = Some(Arc::clone(&self.launch));
+        Ok(())
     }
 
     pub fn id(&self) -> ResourceId {

@@ -1,5 +1,7 @@
+mod engine;
 use super::*;
 use crate::adapters::{Inventory, Kind, Lease, Resource, Work};
+pub use engine::EngineRuntime;
 pub const OP_TIMEOUT_SECS: u64 = 5;
 use std::net::Ipv4Addr;
 

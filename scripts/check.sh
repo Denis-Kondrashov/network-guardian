@@ -40,3 +40,4 @@ for round in {1..10}; do
 done
 cargo run --locked --offline --bin ng-sim -- demo
 timeout 20s cargo run --locked --offline --bin ng-linux -- demo
+timeout 20s cargo run --locked --offline --bin ng-linux -- supervise

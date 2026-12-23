@@ -440,6 +440,27 @@ impl ResourceInventory {
         if !r.cleanup_confirmed() {
             return Err(RegistryError::Unconfirmed);
         }
+        self.remove_record(id, owner)
+    }
+
+    // Only the local executor can roll back a reservation when no Child
+    // was returned. A lost reply for an existing launch must use mark_lost.
+    pub(crate) fn abort_spawn(&mut self, id: ResourceId, work: Work) -> Result<(), RegistryError> {
+        let r = self.get(id).ok_or(RegistryError::UnknownResource)?;
+        if r.launch.is_some()
+            || r.work != Some(work)
+            || work.operation != Operation::Start
+            || r.lifecycle != Lifecycle::Pending
+            || r.confirmed.is_some()
+            || !r.users.is_empty()
+        {
+            return Err(RegistryError::Unfinished);
+        }
+        self.remove_record(id, r.owner)
+    }
+
+    fn remove_record(&mut self, id: ResourceId, owner: ResourceOwner) -> Result<(), RegistryError> {
+        let r = self.get(id).ok_or(RegistryError::UnknownResource)?;
         if let ResourceKind::Route(kind) = r.kind {
             self.transport.remove(&Resource {
                 instance: owner.instance,
