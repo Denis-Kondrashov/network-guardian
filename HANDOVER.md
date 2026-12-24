@@ -1,5 +1,7 @@
 # Network Guardian · передача проекта и продолжение разработки
 
+**24 декабря 2026 · 2.2A.6**. В `feature/linux-guard` опубликованы изменения по `3da76fe` включительно. Локально реализован [запуск из профиля](docs/CONFIGURED-SUPERVISOR.md) с явным `run --local-engine`, командами stdin, reload и историей. [240 тестов](docs/TESTS.md#configured-supervisor) прошли в трёх режимах. На другой машине создайте отдельный временный профиль по примеру из документа. PID и разрешения из истории не восстанавливаются. Сетевой готовности и защиты нет.
+
 **24 декабря 2026 · 2.2A.5**. В `feature/linux-guard` опубликованы изменения по `7f96699` включительно. Локально добавлены [guardian-config и команды ng-linux](docs/CONFIGURATION.md). [221 тест](docs/TESTS.md#configuration) прошёл в трёх режимах. Имена и настройки сохраняются между запусками. Supervisor пока использует собственный сценарий, история не подтверждает владение процессом или состояние сети.
 
 **23 декабря 2026 · 2.2A.4**. Локальная ветка `feature/linux-guard` от `5bb7a21`. [Supervisor](docs/LINUX-ENGINE-SUPERVISOR.md) автоматически обнаруживает завершение собственного Engine и восстанавливает его по таймеру Route Runtime. [196 тестов](docs/TESTS.md#linux-supervisor) прошли в трёх режимах. Команда `ng-linux supervise --json` выдаёт JSON Lines. Сетевых подтверждений и восстановления после перезапуска всей программы нет.
@@ -58,7 +60,7 @@ Network Guardian — локальный настольный клиент для
 
 ### 2.1. Что исполняется сегодня
 
-Один Cargo workspace с `resolver = "2"` и общим `Cargo.lock` формата 4. Три собственных пакета 0.1.0 на Rust 2021 с `publish = false` и `unsafe_code = "forbid"`. Переносимое хранилище `guardian-config` использует `guardian`. `guardian-linux` использует обе библиотеки и выбирает каталоги XDG. Симулятор зависит только от ядра. Настройки и диагностический снимок разделены. Состояние Runtime остаётся в памяти. Для первого заполнения кеша [зависимостей](docs/THIRD_PARTY.md) на другой машине выполните `cargo fetch --locked` перед офлайн-проверками.
+Один Cargo workspace с `resolver = "2"` и общим `Cargo.lock` формата 4. Три собственных пакета 0.1.0 на Rust 2021 с `publish = false` и `unsafe_code = "forbid"`. Переносимое хранилище `guardian-config` использует `guardian`. `guardian-linux` использует обе библиотеки и выбирает каталоги XDG. Симулятор зависит только от ядра. Настройки и диагностический снимок разделены. Состояние Runtime остаётся в памяти. [ConfiguredSupervisor](docs/CONFIGURED-SUPERVISOR.md) применяет изменения через диспетчер и сохраняет счётчики в отдельном потоке. Для первого заполнения кеша [зависимостей](docs/THIRD_PARTY.md) на другой машине выполните `cargo fetch --locked` перед офлайн-проверками.
 
 ```text
 ng-sim demo → scenario::issue → Coordinator::command → State конкретного RouteId
@@ -598,7 +600,7 @@ cargo run --release --locked --offline --example shapes -- unique 2000
 
 Готовое первое сообщение для продолжения без сетевых действий.
 
-> Проверь текущую ветку и историю от 7f96699. Этап 2.2A.5 в feature/linux-guard добавил хранение настроек и управление маршрутами через CLI. Прочитай AGENTS.md, HANDOVER.md, STATUS, GUARD-CONTRACTS, LINUX-RESOURCE-INVENTORY, LINUX-RESOURCE-OBSERVER, LINUX-ENGINE-SUPERVISOR, CONFIGURATION, THIRD_PARTY, TESTS и NEXT-STEPS. Сохраняй ограничения 2.1C и независимость маршрутов. Следуй актуальному заданию владельца.
+> Проверь текущую ветку и историю от 3da76fe. Этап 2.2A.6 в feature/linux-guard связал локальный Supervisor с профилем и историей. Прочитай AGENTS.md, HANDOVER.md, STATUS, GUARD-CONTRACTS, LINUX-RESOURCE-INVENTORY, LINUX-RESOURCE-OBSERVER, LINUX-ENGINE-SUPERVISOR, CONFIGURATION, CONFIGURED-SUPERVISOR, THIRD_PARTY, TESTS и NEXT-STEPS. Сохраняй ограничения 2.1C и независимость маршрутов. Следуй актуальному заданию владельца.
 
 <a id="index"></a>
 ## 12. Индекс документации и материалов переноса

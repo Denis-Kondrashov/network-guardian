@@ -1,5 +1,8 @@
 //! One serialized dispatcher, one blocking launcher/pipe reader per active
 //! engine. No adapter I/O under a shared Runtime lock.
+mod plan;
+use crate::history::HistorySink;
+pub(crate) use plan::Plan;
 mod slot;
 mod watch;
 
@@ -9,7 +12,7 @@ use guardian::{
     domain::{Error, Group, Instance, Operation, RouteId},
     guard::Binding,
     policy::Profile,
-    runtime::{EngineRuntime, Intent, Recovery, Timer},
+    runtime::{EnginePolicy, EngineRuntime, Intent, Recovery, Timer},
 };
 use slot::Slot;
 use std::{
@@ -26,11 +29,29 @@ use std::{
 use watch::{Update, Watch};
 
 const WATCHDOG: Duration = Duration::from_millis(500);
+#[cfg(test)]
 const STABLE: Duration = Duration::from_secs(guardian::runtime::ENGINE_STABLE_SECS);
 pub const EVENT_CAPACITY: usize = 128;
 
 type Factory = Arc<dyn Fn(Instance) -> Command + Send + Sync>;
-type Events = Arc<(Mutex<VecDeque<EngineEvent>>, Condvar)>;
+type Events = Arc<(
+    Mutex<VecDeque<EngineEvent>>,
+    Condvar,
+    std::sync::atomic::AtomicU64,
+)>;
+
+fn send_error<T>(e: mpsc::TrySendError<T>) -> Error {
+    match e {
+        mpsc::TrySendError::Full(_) => Error::Busy,
+        mpsc::TrySendError::Disconnected(_) => Error::Executor,
+    }
+}
+fn receive_error(e: mpsc::RecvTimeoutError) -> Error {
+    match e {
+        mpsc::RecvTimeoutError::Timeout => Error::Timeout,
+        mpsc::RecvTimeoutError::Disconnected => Error::Executor,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Key {
@@ -47,8 +68,12 @@ pub enum EngineCommand {
     Inspect,
 }
 
+type Snapshots = BTreeMap<RouteId, EngineSnapshot>;
+
 enum Message {
+    Snapshots(SyncSender<Result<Snapshots, Error>>),
     Wake(Key),
+    Apply(Arc<Plan>, SyncSender<Result<(), Error>>),
     Request(
         RouteId,
         Option<EngineCommand>,
@@ -95,12 +120,21 @@ impl Dispatcher {
         }
     }
 
+    fn snapshots(&self, slots: &BTreeMap<RouteId, Slot>) -> Result<Snapshots, Error> {
+        slots
+            .iter()
+            .map(|(&id, slot)| Ok((id, slot.snapshot(self)?)))
+            .collect()
+    }
+
     fn run(
         mut self,
         mut slots: BTreeMap<RouteId, Slot>,
         rx: Receiver<Message>,
         closing: Arc<AtomicBool>,
-    ) -> Result<(), Error> {
+        history: Option<HistorySink>,
+    ) -> Result<Snapshots, Error> {
+        let mut active: Option<Arc<Plan>> = None;
         let mut shutdown = None;
         let mut audit = WATCHDOG;
         loop {
@@ -121,7 +155,25 @@ impl Dispatcher {
                     slot.command(&mut self, EngineCommand::Stop)?;
                 }
             }
+            let mut dirty = false;
             match message {
+                Ok(Message::Snapshots(reply)) => {
+                    let _ = reply.try_send(self.snapshots(&slots));
+                }
+                Ok(Message::Apply(plan, reply)) => {
+                    let result = if shutdown.is_some() {
+                        Err(Error::Cancelled)
+                    } else if active.as_ref().is_some_and(|p| plan.revision <= p.revision) {
+                        Err(Error::StaleVersion)
+                    } else {
+                        self.apply(&mut slots, &plan)
+                    };
+                    if result.is_ok() {
+                        dirty = active.is_some();
+                        active = Some(plan);
+                    }
+                    let _ = reply.try_send(result);
+                }
                 Ok(Message::Request(id, cmd, reply)) => {
                     let result = slots
                         .get_mut(&id)
@@ -163,10 +215,19 @@ impl Dispatcher {
                         slot.fault(error);
                     }
                 }
+                dirty |= std::mem::take(&mut slot.dirty);
+            }
+            if dirty {
+                if let (Some(plan), Some(sink)) = (&active, &history) {
+                    sink.submit(plan.history(&slots));
+                }
             }
             if let Some(end) = shutdown {
-                if self.inventory.records.is_empty() && self.workers.is_empty() {
-                    return Ok(());
+                if self.inventory.records.is_empty()
+                    && self.workers.is_empty()
+                    && slots.values().all(|s| s.deadline().is_none())
+                {
+                    return self.snapshots(&slots);
                 }
                 if now >= end {
                     return Err(Error::Timeout);
@@ -182,7 +243,8 @@ pub struct EngineSupervisor {
     tx: SyncSender<Message>,
     events: Events,
     closing: Arc<AtomicBool>,
-    worker: Option<JoinHandle<Result<(), Error>>>,
+    worker: Option<JoinHandle<Result<Snapshots, Error>>>,
+    final_state: Option<Snapshots>,
 }
 
 impl EngineSupervisor {
@@ -208,6 +270,27 @@ impl EngineSupervisor {
                 return Err(Error::Duplicate);
             }
         }
+        Self::spawn(core, slots, Arc::new(factory), None)
+    }
+
+    pub(crate) fn local(
+        history: HistorySink,
+        factory: impl Fn(Instance) -> Command + Send + Sync + 'static,
+    ) -> Result<Self, Error> {
+        Self::spawn(
+            EngineRuntime::local()?,
+            BTreeMap::new(),
+            Arc::new(factory),
+            Some(history),
+        )
+    }
+
+    fn spawn(
+        core: EngineRuntime,
+        slots: BTreeMap<RouteId, Slot>,
+        factory: Factory,
+        history: Option<HistorySink>,
+    ) -> Result<Self, Error> {
         let (tx, rx) = mpsc::sync_channel(64);
         let events = Events::default();
         let closing = Arc::new(AtomicBool::new(false));
@@ -220,18 +303,19 @@ impl EngineSupervisor {
             epoch: Instant::now(),
             events: events.clone(),
             inbox: tx.clone(),
-            factory: Arc::new(factory),
+            factory,
         };
         let flag = closing.clone();
         let worker = thread::Builder::new()
             .name("ng-supervisor".into())
-            .spawn(move || dispatcher.run(slots, rx, flag))
+            .spawn(move || dispatcher.run(slots, rx, flag, history))
             .map_err(|_| Error::Executor)?;
         Ok(Self {
             tx,
             events,
             closing,
             worker: Some(worker),
+            final_state: None,
         })
     }
 
@@ -239,15 +323,9 @@ impl EngineSupervisor {
         let (tx, rx) = mpsc::sync_channel(1);
         self.tx
             .try_send(Message::Request(id, cmd, tx))
-            .map_err(|e| match e {
-                mpsc::TrySendError::Full(_) => Error::Busy,
-                mpsc::TrySendError::Disconnected(_) => Error::Executor,
-            })?;
+            .map_err(send_error)?;
         rx.recv_timeout(Duration::from_secs(3))
-            .map_err(|e| match e {
-                mpsc::RecvTimeoutError::Timeout => Error::Timeout,
-                _ => Error::Executor,
-            })?
+            .map_err(receive_error)?
     }
 
     /// Acknowledges the command. Completion is visible via events or snapshots.
@@ -261,7 +339,7 @@ impl EngineSupervisor {
 
     /// Single consumable, bounded FIFO. A slow consumer can refresh snapshots.
     pub fn next_event(&self, timeout: Duration) -> Result<Option<EngineEvent>, Error> {
-        let (queue, wake) = &*self.events;
+        let (queue, wake, _) = &*self.events;
         let guard = queue.lock().map_err(|_| Error::Executor)?;
         let (mut queue, _) = wake
             .wait_timeout_while(guard, timeout, |q| q.is_empty())
@@ -269,11 +347,29 @@ impl EngineSupervisor {
         Ok(queue.pop_front())
     }
 
+    /// A coherent view of all slots in one dispatcher turn, also available
+    /// after successful shutdown, once all reader threads have been joined.
+    pub(crate) fn snapshots(&self) -> Result<Snapshots, Error> {
+        if let Some(rows) = &self.final_state {
+            return Ok(rows.clone());
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.tx
+            .try_send(Message::Snapshots(tx))
+            .map_err(send_error)?;
+        rx.recv_timeout(Duration::from_secs(3))
+            .map_err(receive_error)?
+    }
+
+    pub fn take_dropped(&self) -> u64 {
+        self.events.2.swap(0, Ordering::Relaxed)
+    }
+
     pub fn shutdown(&mut self) -> Result<(), Error> {
         self.closing.store(true, Ordering::Release);
         let _ = self.tx.try_send(Message::Shutdown);
         if let Some(worker) = self.worker.take() {
-            worker.join().map_err(|_| Error::Executor)??;
+            self.final_state = Some(worker.join().map_err(|_| Error::Executor)??);
         }
         Ok(())
     }

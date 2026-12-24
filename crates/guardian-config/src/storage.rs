@@ -27,6 +27,11 @@ impl Store {
             state_dir: state_dir.into(),
         }
     }
+    /// Keep this handle for the lifetime of the profile's foreground owner.
+    pub fn supervisor_lock(&self) -> Result<std::fs::File> {
+        files::supervisor_lock(&self.config_dir)
+    }
+
     pub fn config_path(&self) -> PathBuf {
         self.config_dir.join("config.toml")
     }

@@ -1,5 +1,6 @@
 mod config;
 mod demo;
+mod foreground;
 mod output;
 mod supervise;
 
@@ -10,6 +11,7 @@ use std::{
 
 const HELP: &str = "ng-linux — наблюдение за собственными процессами Engine
 Использование: ng-linux demo [--json] | supervise [--json] | --help | --version
+ng-linux run --local-engine [--json]  (status, start, stop, restart, reload, help, quit)
 Демо запускает собственные дочерние процессы без сети. Сетевая защита не активируется.";
 
 // No arguments, network, output or descendants. Closing the parent's
@@ -40,6 +42,11 @@ fn main() -> ExitCode {
                     "Аргументы должны быть в UTF-8",
                 )),
             }
+        }
+        (Some("run"), Some(mode), flag)
+            if mode == "--local-engine" && raw.len() <= 3 && flag.is_none_or(|f| f == "--json") =>
+        {
+            foreground::run(executable, &mut out, flag.is_some())
         }
         (Some("demo"), None, None) => demo::run(executable, &mut out, false),
         (Some("demo"), Some(flag), None) if flag == "--json" => {

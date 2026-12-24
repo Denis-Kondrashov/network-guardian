@@ -73,8 +73,17 @@ impl Coordinator {
         Self::with_source(profile, source)
     }
 
-    fn with_source(profile: Profile, mut source: impl Read) -> Result<Self, Error> {
+    fn with_source(profile: Profile, source: impl Read) -> Result<Self, Error> {
         let rules = profile.compile()?;
+        Self::from_parts(rules, profile.servers, profile.routes, source)
+    }
+
+    fn from_parts(
+        rules: policy::Rules,
+        servers: Vec<Server>,
+        specs: Vec<RouteSpec>,
+        mut source: impl Read,
+    ) -> Result<Self, Error> {
         let mut bytes = [0; 16];
         source
             .read_exact(&mut bytes)
@@ -83,20 +92,20 @@ impl Coordinator {
         if session == 0 {
             return Err(Error::SessionExhausted);
         }
-        let servers: BTreeMap<_, _> = profile.servers.iter().map(|s| (s.id, s.exit)).collect();
+        let exits: BTreeMap<_, _> = servers.iter().map(|s| (s.id, s.exit)).collect();
         let mut routes = BTreeMap::new();
-        for spec in &profile.routes {
+        for spec in &specs {
             let exit = spec
                 .hops
                 .first()
-                .and_then(|id| servers.get(id))
+                .and_then(|id| exits.get(id))
                 .ok_or(Error::UnknownServer)?;
             routes.insert(spec.id, State::new(session, spec.id, *exit));
         }
         Ok(Self {
             rules: Arc::new(rules),
-            servers: profile.servers.into(),
-            specs: profile.routes.into(),
+            servers: servers.into(),
+            specs: specs.into(),
             processes: Processes::default(),
             routes,
             guards: BTreeMap::new(),

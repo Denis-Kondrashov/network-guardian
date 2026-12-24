@@ -50,7 +50,20 @@ cargo build --locked --offline --bin ng-linux
 )
 ```
 
-Europe сохраняет ID Germany. Статус `unconfigured` означает отсутствие транспорта. Профили не запускают процессы и не меняют сеть. Для удаления сначала выполните `route disable NAME`, затем `route remove NAME`. [Схема, все команды и явное восстановление](docs/CONFIGURATION.md).
+Europe сохраняет ID Germany. Статус `unconfigured` означает отсутствие транспорта. Редактирование профиля не запускает процессы и не меняет сеть. Для удаления сначала выполните `route disable NAME`, затем `route remove NAME`. [Схема, все команды и явное восстановление](docs/CONFIGURATION.md).
+
+## Управление процессами из сохранённого профиля
+
+В терминале с настроенным профилем выполните одну из команд. Для временного примера выше вставьте `"$cli" run --local-engine` перед закрывающей скобкой.
+
+```bash
+cargo run --locked --offline --bin ng-linux -- run --local-engine
+cargo run --locked --offline --bin ng-linux -- run --local-engine --json
+```
+
+Внутри сеанса доступны `status`, `status ID`, `start ID`, `stop ID`, `restart ID`, `reload`, `help` и `quit`. Во втором терминале с теми же XDG можно менять маршруты обычными командами `ng-linux route`. Введите `reload` в первом терминале для применения правок. Временная остановка сохраняется при переименовании. Для постоянного отключения используйте `route disable NAME`.
+
+Запускаются только собственные помощники без сети. Рабочий VPN не создаётся. [Пошаговый пример с четырьмя маршрутами и двумя терминалами](docs/CONFIGURED-SUPERVISOR.md).
 
 ## Запуск из корня проекта
 

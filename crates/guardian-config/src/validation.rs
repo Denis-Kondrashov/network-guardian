@@ -1,5 +1,5 @@
 use crate::{Config, Error, History, Result, VERSION};
-use guardian::runtime::RECOVERY_DELAYS;
+use guardian::runtime::EnginePolicy;
 use std::collections::BTreeSet;
 
 pub(crate) fn version(v: u32) -> Result<()> {
@@ -47,14 +47,7 @@ impl Config {
             if r.server_id.is_some_and(|id| !servers.contains(&id)) {
                 return Err(Error::Invalid("Нет указанного сервера"));
             }
-            let p = r.recovery;
-            if p.initial_delay_secs < RECOVERY_DELAYS[0]
-                || p.initial_delay_secs > p.max_delay_secs
-                || p.max_delay_secs > RECOVERY_DELAYS[RECOVERY_DELAYS.len() - 1]
-                || !(1..=86400).contains(&p.stable_secs)
-            {
-                return Err(Error::Invalid("Требуется 1 ≤ начальная задержка ≤ максимальная ≤ 60 с и стабильность 1–86400 с"));
-            }
+            r.engine_policy()?;
         }
         if self
             .settings
@@ -88,4 +81,22 @@ fn invalid_character(c: char) -> bool {
         || matches!(c,
         '\u{061c}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
         | '\u{200b}'..='\u{200f}' | '\u{feff}')
+}
+
+impl crate::Route {
+    pub fn engine_policy(&self) -> Result<EnginePolicy> {
+        let p = self.recovery;
+        EnginePolicy::new(
+            self.enabled,
+            p.auto_restart,
+            p.initial_delay_secs,
+            p.max_delay_secs,
+            p.stable_secs,
+        )
+        .map_err(|_| {
+            Error::Invalid(
+                "Требуется 1 ≤ начальная задержка ≤ максимальная ≤ 60 с и стабильность 1–86400 с",
+            )
+        })
+    }
 }

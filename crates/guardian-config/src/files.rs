@@ -42,11 +42,26 @@ pub fn exists(path: &Path) -> Result<bool> {
     }
 }
 
-pub fn lock(dir: &Path) -> Result<File> {
+fn lock_file(dir: &Path, filename: &str) -> Result<File> {
     directory(dir)?;
-    let name = dir.join("store.lock");
+    let name = dir.join(filename);
     exists(&name)?;
-    let f = options().read(true).create(true).open(name)?;
+    Ok(options().read(true).create(true).open(name)?)
+}
+
+pub fn supervisor_lock(dir: &Path) -> Result<File> {
+    let file = lock_file(dir, "supervisor.lock")?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => {
+            Err(Error::Invalid("Профиль уже занят работающим Supervisor"))
+        }
+        Err(TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
+pub fn lock(dir: &Path) -> Result<File> {
+    let f = lock_file(dir, "store.lock")?;
     let start = Instant::now();
     loop {
         match f.try_lock() {

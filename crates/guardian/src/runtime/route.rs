@@ -1,7 +1,7 @@
 mod engine;
 use super::*;
 use crate::adapters::{Inventory, Kind, Lease, Resource, Work};
-pub use engine::EngineRuntime;
+pub use engine::{EnginePolicy, EngineRuntime};
 pub const OP_TIMEOUT_SECS: u64 = 5;
 use std::net::Ipv4Addr;
 
@@ -99,6 +99,8 @@ pub struct State {
     pending: Option<Token>,
     dispatch_by: Option<u64>,
     backoff: usize,
+    pub engine_policy: EnginePolicy,
+    engine_since: Option<u64>,
     // Route generation at creation of each still-owned resource.
     engine: Option<u64>,
     tun: Option<u64>,
@@ -144,6 +146,8 @@ impl State {
             pending: None,
             dispatch_by: None,
             backoff: 0,
+            engine_policy: EnginePolicy::default(),
+            engine_since: None,
             engine: None,
             tun: None,
             dns: None,
@@ -235,7 +239,7 @@ impl State {
         ) {
             return;
         }
-        let Some(due) = now.checked_add(RECOVERY_DELAYS[self.backoff]) else {
+        let Some(due) = now.checked_add(self.engine_policy.delay(self.backoff)) else {
             self.recovery = Recovery::ClockExhausted;
             return;
         };
@@ -249,7 +253,7 @@ impl State {
             due,
             sequence: self.sequence,
         });
-        self.backoff = (self.backoff + 1).min(RECOVERY_DELAYS.len() - 1);
+        self.backoff = (self.backoff + 1).min(RECOVERY_DELAYS.len());
     }
 
     pub(super) fn fail(&mut self, reason: Fault, now: u64) {

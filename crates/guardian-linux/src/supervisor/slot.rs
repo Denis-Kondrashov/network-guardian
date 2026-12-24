@@ -15,6 +15,8 @@ fn registry(error: RegistryError) -> Error {
 
 pub(super) struct Slot {
     status: EngineStatus,
+    generation: u64,
+    pub(super) dirty: bool,
     configured: Vec<Group>,
     binding_generation: u64,
     launch: Option<Work>,
@@ -33,6 +35,8 @@ pub(super) struct Slot {
 impl Slot {
     pub fn new(instance: Instance, configured: Vec<Group>) -> Self {
         Self {
+            dirty: false,
+            generation: 0,
             status: EngineStatus {
                 route: instance.route,
                 instance,
@@ -44,6 +48,7 @@ impl Slot {
                 uptime: Duration::ZERO,
                 delay: None,
                 auto_restart: true,
+                desired_running: false,
                 stable: false,
             },
             configured,
@@ -62,11 +67,66 @@ impl Slot {
         }
     }
 
+    pub(super) fn last_seen(&self, id: u32) -> Option<guardian_config::LastSeen> {
+        (self.generation != 0).then_some(guardian_config::LastSeen {
+            id,
+            generation: self.generation,
+            exits: self.status.stats.exits,
+        })
+    }
+
+    pub(super) fn configure(
+        &mut self,
+        d: &mut Dispatcher,
+        policy: EnginePolicy,
+        added: bool,
+    ) -> Result<(), Error> {
+        let id = self.status.route;
+        let old = d.core.state(id)?.engine_policy;
+        self.status.auto_restart = policy.auto_restart();
+        if !policy.enabled() || (!policy.auto_restart() && self.retry.is_some()) {
+            self.stop(d, false)?;
+        }
+        d.core.configure(id, policy)?;
+        if let Some((deadline, previous)) = self.retry {
+            let Recovery::Scheduled(timer) = d.core.state(id)?.recovery else {
+                return Err(Error::WrongState);
+            };
+            if previous != timer {
+                // Preserve the sub-second offset of the original observation.
+                let due = if timer.due >= previous.due {
+                    deadline + Duration::from_secs(timer.due - previous.due)
+                } else {
+                    deadline.saturating_sub(Duration::from_secs(previous.due - timer.due))
+                };
+                self.retry = Some((due, timer));
+                self.event(d, Event::RestartScheduled);
+            }
+        }
+        if old.stable_secs() != policy.stable_secs() && self.status.phase == Phase::Running {
+            // A policy edit is not a fresh observation.
+            self.status.stable = false;
+            self.check_at = Some(d.elapsed());
+        }
+        if policy.enabled() && (added || !old.enabled()) {
+            if self.status.phase == Phase::Stopping {
+                self.restart = true;
+            } else {
+                self.start(d, None)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn key(&self) -> Option<Key> {
         Some(Key {
             owner: self.status.instance,
             id: self.status.resource?,
         })
+    }
+
+    pub(super) fn waiting(&self) -> bool {
+        self.retry.is_some()
     }
 
     pub fn deadline(&self) -> Option<Duration> {
@@ -75,6 +135,10 @@ impl Slot {
 
     fn current(&self, d: &Dispatcher) -> EngineStatus {
         let mut status = self.status;
+        status.desired_running = self.restart
+            || d.core
+                .state(status.route)
+                .is_ok_and(|s| s.intent == Intent::Connected);
         if let Some(start) = self.started {
             status.uptime = d.elapsed().saturating_sub(start);
         }
@@ -108,10 +172,11 @@ impl Slot {
             kind,
             status: self.current(d),
         };
-        let (queue, wake) = &*d.events;
+        let (queue, wake, lost) = &*d.events;
         if let Ok(mut events) = queue.lock() {
             if events.len() >= EVENT_CAPACITY {
                 events.pop_front();
+                lost.fetch_add(1, Ordering::Relaxed);
             }
             events.push_back(event);
             wake.notify_one();
@@ -137,11 +202,8 @@ impl Slot {
             EngineCommand::Stop => self.stop(d, false),
             EngineCommand::Restart => self.stop(d, true),
             EngineCommand::AutoRestart(enabled) => {
-                self.status.auto_restart = enabled;
-                if !enabled && self.retry.is_some() {
-                    self.stop(d, false)?;
-                }
-                Ok(())
+                let policy = d.core.state(self.status.route)?.engine_policy;
+                self.configure(d, policy.with_auto_restart(enabled), false)
             }
             EngineCommand::Inspect => {
                 if self.child.is_none()
@@ -198,8 +260,9 @@ impl Slot {
         self.watch = None;
         d.inventory.abort_spawn(key.id, work).map_err(registry)?;
         self.status.resource = None;
+        let intended = d.core.state(key.owner.route)?.intent == Intent::Stopped;
         d.core.launch_failed(work, error)?;
-        if d.core.state(key.owner.route)?.intent == Intent::Stopped {
+        if intended {
             return self.stopped(d);
         }
         self.failure(d, error);
@@ -216,6 +279,10 @@ impl Slot {
     }
 
     fn schedule(&mut self, d: &mut Dispatcher) -> Result<(), Error> {
+        if !self.status.auto_restart {
+            self.loss = None;
+            return self.stopped(d);
+        }
         let Recovery::Scheduled(timer) = d.core.state(self.status.route)?.recovery else {
             return Err(d
                 .core
@@ -230,9 +297,7 @@ impl Slot {
             timer,
         ));
         self.status.phase = Phase::Waiting;
-        if !self.status.auto_restart {
-            return self.stop(d, false);
-        }
+
         self.event(d, Event::RestartScheduled);
         Ok(())
     }
@@ -336,6 +401,8 @@ impl Slot {
                     return Err(Error::UnknownOwner);
                 }
                 child.bind(&mut d.inventory, work).map_err(registry)?;
+                self.dirty = true;
+                self.generation = key.owner.generation;
                 self.status.pid = Some(child.pid());
                 self.status.stats.starts = self.status.stats.starts.saturating_add(1);
                 self.started = Some(d.elapsed());
@@ -443,7 +510,10 @@ impl Slot {
                     self.confirmed = Some(d.elapsed());
                 }
                 let since = *self.confirmed.get_or_insert(d.elapsed());
-                let stable = d.elapsed().saturating_sub(since) >= STABLE;
+                let interval = Duration::from_secs(
+                    d.core.state(self.status.route)?.engine_policy.stable_secs(),
+                );
+                let stable = d.elapsed().saturating_sub(since) >= interval;
                 d.core.running(work, stable)?;
                 if first {
                     self.binding_generation = self
@@ -473,7 +543,7 @@ impl Slot {
                     }
                 }
                 if !stable {
-                    self.check_at = Some(since + STABLE);
+                    self.check_at = Some(since + interval);
                 }
                 self.fallback(d);
                 Ok(())
@@ -541,6 +611,7 @@ impl Slot {
             .map(|at| detected.saturating_duration_since(at));
         stats.last_exit = Some(status);
         stats.exits = stats.exits.saturating_add(1);
+        self.dirty = true;
         self.status.uptime = self
             .started
             .take()

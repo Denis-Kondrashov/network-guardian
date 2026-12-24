@@ -22,3 +22,7 @@ pub use supervisor::*;
 
 mod paths;
 pub use paths::user_store;
+
+mod configured;
+mod history;
+pub use configured::*;

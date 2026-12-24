@@ -69,6 +69,7 @@ pub struct EngineStatus {
     pub uptime: Duration,
     pub delay: Option<Duration>,
     pub auto_restart: bool,
+    pub desired_running: bool,
     /// A second successful read after the stability interval. Process only.
     pub stable: bool,
 }

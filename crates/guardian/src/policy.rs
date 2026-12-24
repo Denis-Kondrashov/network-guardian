@@ -19,6 +19,15 @@ pub(crate) struct Rules {
 }
 
 impl Rules {
+    // Private EngineRuntime never resolves flows or installs routing rules.
+    pub(crate) fn engine_only() -> Self {
+        Self {
+            apps: BTreeMap::new(),
+            sites: BTreeMap::new(),
+            docker: RouteId('\0'),
+        }
+    }
+
     pub(crate) fn changes(&self, other: &Self) -> BTreeSet<RouteId> {
         let mut changed = BTreeSet::new();
         if self.docker != other.docker {
