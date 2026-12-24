@@ -1,3 +1,4 @@
+mod config;
 mod demo;
 mod output;
 mod supervise;
@@ -22,13 +23,24 @@ fn worker() -> io::Result<()> {
 }
 
 fn main() -> ExitCode {
-    let mut args = std::env::args_os().skip(1);
+    let raw: Vec<_> = std::env::args_os().skip(1).collect();
+    let mut args = raw.iter();
     let (cmd, option, extra) = (args.next(), args.next(), args.next());
     let mut out = io::stdout().lock();
     let executable = std::path::Path::new("/proc/self/exe");
-    let result = match (cmd.as_deref().and_then(|s| s.to_str()), option, extra) {
-        (Some("--help"), None, None) => writeln!(out, "{HELP}"),
+    let result = match (cmd.and_then(|s| s.to_str()), option, extra) {
+        (Some("--help"), None, None) => writeln!(out, "{HELP}\n{}", config::USAGE),
         (Some("--version"), None, None) => writeln!(out, "ng-linux {}", env!("CARGO_PKG_VERSION")),
+        (Some("config" | "route" | "state"), _, _) => {
+            let parsed: Option<Vec<_>> = raw.iter().map(|s| s.to_str()).collect();
+            match parsed {
+                Some(args) => config::run(&mut out, &args),
+                None => Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Аргументы должны быть в UTF-8",
+                )),
+            }
+        }
         (Some("demo"), None, None) => demo::run(executable, &mut out, false),
         (Some("demo"), Some(flag), None) if flag == "--json" => {
             demo::run(executable, &mut out, true)
@@ -54,7 +66,11 @@ fn main() -> ExitCode {
     };
     if let Err(e) = result.and_then(|()| out.flush()) {
         let _ = writeln!(io::stderr(), "ng-linux: {e}");
-        return ExitCode::FAILURE;
+        return if e.kind() == io::ErrorKind::InvalidInput {
+            ExitCode::from(2)
+        } else {
+            ExitCode::FAILURE
+        };
     }
     ExitCode::SUCCESS
 }

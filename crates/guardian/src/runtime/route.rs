@@ -6,7 +6,8 @@ pub const OP_TIMEOUT_SECS: u64 = 5;
 use std::net::Ipv4Addr;
 
 pub const FRESHNESS: u64 = 120;
-const DELAYS: [u64; 6] = [1, 2, 5, 10, 30, 60];
+pub const ENGINE_STABLE_SECS: u64 = 10;
+pub const RECOVERY_DELAYS: [u64; 6] = [1, 2, 5, 10, 30, 60];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Intent {
@@ -234,7 +235,7 @@ impl State {
         ) {
             return;
         }
-        let Some(due) = now.checked_add(DELAYS[self.backoff]) else {
+        let Some(due) = now.checked_add(RECOVERY_DELAYS[self.backoff]) else {
             self.recovery = Recovery::ClockExhausted;
             return;
         };
@@ -248,7 +249,7 @@ impl State {
             due,
             sequence: self.sequence,
         });
-        self.backoff = (self.backoff + 1).min(DELAYS.len() - 1);
+        self.backoff = (self.backoff + 1).min(RECOVERY_DELAYS.len() - 1);
     }
 
     pub(super) fn fail(&mut self, reason: Fault, now: u64) {

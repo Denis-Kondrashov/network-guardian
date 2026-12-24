@@ -26,7 +26,7 @@ use std::{
 use watch::{Update, Watch};
 
 const WATCHDOG: Duration = Duration::from_millis(500);
-const STABLE: Duration = Duration::from_secs(10);
+const STABLE: Duration = Duration::from_secs(guardian::runtime::ENGINE_STABLE_SECS);
 pub const EVENT_CAPACITY: usize = 128;
 
 type Factory = Arc<dyn Fn(Instance) -> Command + Send + Sync>;

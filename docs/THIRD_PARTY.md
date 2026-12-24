@@ -1,6 +1,22 @@
 # Компоненты и лицензии · модель и лаборатория
 
-## Фактический состав
+## Фактический состав · 24 декабря 2026 · 2.2A.5
+
+Три собственных пакета 0.1.0 с `publish = false`. Внешние пакеты получены из локального кеша crates.io. Для утверждённого набора проверены граф всех целей, манифесты, тексты LICENSE-MIT, LICENSE-UNICODE и контрольные суммы SHA-256 архивов относительно Cargo.lock. Изменений в исходниках зависимостей нет. Внешних бинарников и сервисов для хранения нет.
+
+| Назначение | Пакеты и версии | SPDX |
+|---|---|---|
+| Сериализация, derive | [serde, serde_core, serde_derive](https://github.com/serde-rs/serde) 1.0.228 | MIT OR Apache-2.0 |
+| Формат TOML 1.1 | [toml](https://github.com/toml-rs/toml) 1.1.4, toml_parser 1.1.3, toml_datetime 1.1.1, toml_writer 1.1.2 (все с суффиксом +spec-1.1.0), serde_spanned 1.1.1 | MIT OR Apache-2.0 |
+| Разбор TOML | [winnow](https://github.com/winnow-rs/winnow) 1.0.4 | MIT |
+| Вывод CLI | [serde_json](https://github.com/serde-rs/json) 1.0.149, [itoa](https://github.com/dtolnay/itoa) 1.0.18 | MIT OR Apache-2.0 |
+| Числа и поиск байтов для JSON | [zmij](https://github.com/dtolnay/zmij) 1.0.21, [memchr](https://github.com/BurntSushi/memchr) 2.8.3 | MIT и Unlicense OR MIT соответственно |
+| Сборка макросов | [proc-macro2](https://github.com/dtolnay/proc-macro2) 1.0.107, [quote](https://github.com/dtolnay/quote) 1.0.47, [syn](https://github.com/dtolnay/syn) 2.0.119 | MIT OR Apache-2.0 |
+| Таблицы для макросов | [unicode-ident](https://github.com/dtolnay/unicode-ident) 1.0.24 | (MIT OR Apache-2.0) AND Unicode-3.0 |
+
+Прямые зависимости ограничены serde (std, derive), toml (serde, parse, display) и serde_json (std). Отключены default-features, поддержка порядка ключей, неограниченная вложенность и отладка TOML не запрашиваются. Локальная сборка остаётся возможной offline при наличии кеша. Для закрытой поставки выбран вариант [MIT](https://spdx.org/licenses/MIT.html) с сохранением исходных уведомлений об авторстве и текстов разрешений. Дополнительно сохранить [уведомление Unicode](https://spdx.org/licenses/Unicode-3.0.html) для соответствующих данных. Перед выпуском сверить состав поставки с SBOM и приложить уведомления. Лицензия собственного кода не меняется.
+
+## Состав на этапе 2.2A.2
 
 23 декабря 2026 года в 2.2A.2 Cargo.lock, metadata и tree подтверждают два собственных пакета 0.1.0. `guardian-linux` использует локальный `guardian`. Новых сторонних пакетов, артефактов или лицензий нет. В обоих пакетах действует `publish = false`. Направление зависимости проверяет [check.sh](../scripts/check.sh).
 

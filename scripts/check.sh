@@ -16,19 +16,21 @@ export CARGO_NET_OFFLINE=true
 set -x
 cargo metadata --format-version 1 --locked --offline > /dev/null
 cargo tree --workspace --all-features --locked --offline
-# Check every target and include build and test dependencies. Compare the
-# resolved local packages, allowing their versions to change independently.
+# Check every target, including build and test dependencies. Match local
+# paths, external versions, activated features and all approved edges.
 graph=$(cargo tree --workspace --all-features --locked --offline --target all \
-  --edges normal,build,dev --no-dedupe --prefix depth --format '{p}')
+  --edges normal,build,dev --no-dedupe --prefix depth --format '{p}|{f}')
 root=$(pwd -P)
-mapfile -t nodes <<< "${graph//$'\n\n'/$'\n'}"
-if [[ ${#nodes[@]} != 3 ||
-      ${nodes[0]} != "0guardian v"*\ "($root/crates/guardian)" ||
-      ${nodes[1]} != "0guardian-linux v"*\ "($root/crates/guardian-linux)" ||
-      ${nodes[2]} != "1${nodes[0]#0}" ]]; then
-  echo 'Ожидаются только локальные пакеты guardian-linux → guardian без других зависимостей.' >&2
-  exit 1
-fi
+printf '%s\n' "${graph//"$root"/WORKSPACE}" | awk '
+  NF {
+    match($0, /^[0-9]+/)
+    depth = substr($0, 1, RLENGTH) + 0
+    package = substr($0, RLENGTH + 1)
+    parent = depth ? stack[depth - 1] : "workspace"
+    print parent " -> " package
+    split(package, parts, " ")
+    stack[depth] = parts[1]
+  }' | LC_ALL=C sort | uniq -c | diff -u scripts/approved-cargo-tree.txt -
 cargo fmt --all -- --check
 cargo check --workspace --all-targets --all-features --locked --offline
 cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings

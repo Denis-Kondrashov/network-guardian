@@ -19,3 +19,6 @@ mod events;
 mod supervisor;
 pub use events::*;
 pub use supervisor::*;
+
+mod paths;
+pub use paths::user_store;

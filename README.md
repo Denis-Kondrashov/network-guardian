@@ -1,4 +1,4 @@
-# Network Guardian · модель, реестр Linux и лаборатория
+# Network Guardian · маршруты, процессы Linux и лаборатория
 
 **Сетевая защита ОС не активирована**
 
@@ -15,6 +15,42 @@
 - [Отложенные задачи](docs/BACKLOG.md) и [следующие проверки](docs/NEXT-STEPS.md)
 
 Для проверки доставки и наблюдения за пакетами доступна отдельная [лаборатория Ubuntu на KVM](docs/LAB.md). Команды модели ниже работают без VM и скачивания образа.
+
+<a id="routes"></a>
+## Сохранение маршрутов
+
+[ng-linux](docs/CONFIGURATION.md) управляет профилями через отдельные запуски CLI. На новом компьютере сначала заполните кеш зависимостей командой `cargo fetch --locked`. Далее сборка и проверки работают офлайн.
+
+Пример в отдельной оболочке создаёт временный профиль. Для обычного использования оставьте свои переменные XDG без изменений. Каталоги по умолчанию — `~/.config/network-guardian` и `~/.local/state/network-guardian`.
+
+```bash
+cargo build --locked --offline --bin ng-linux
+(
+  set -e
+  profile=$(mktemp -d /tmp/ng-profile.XXXXXXXX)
+  export XDG_CONFIG_HOME="$profile/config" XDG_STATE_HOME="$profile/state"
+  cli=target/debug/ng-linux
+  "$cli" config path
+  "$cli" config init
+  "$cli" route add Germany
+  "$cli" route add USA
+  "$cli" route add France
+  "$cli" route list
+  "$cli" route rename Germany Europe
+  "$cli" route set USA --auto-restart false
+  "$cli" route set USA --initial-delay 2
+  "$cli" route set USA --max-delay 30
+  "$cli" route set USA --stable-secs 15
+  "$cli" route disable France
+  "$cli" route list
+  "$cli" route show USA --json
+  "$cli" config validate
+  "$cli" config show
+  "$cli" state show
+)
+```
+
+Europe сохраняет ID Germany. Статус `unconfigured` означает отсутствие транспорта. Профили не запускают процессы и не меняют сеть. Для удаления сначала выполните `route disable NAME`, затем `route remove NAME`. [Схема, все команды и явное восстановление](docs/CONFIGURATION.md).
 
 ## Запуск из корня проекта
 

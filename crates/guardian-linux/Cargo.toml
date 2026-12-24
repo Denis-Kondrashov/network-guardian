@@ -6,6 +6,8 @@ publish = false
 
 [dependencies]
 guardian = { path = "../guardian" }
+guardian-config = { path = "../guardian-config" }
+serde_json = { version = "1", default-features = false, features = ["std"] }
 
 [lints.rust]
 unsafe_code = "forbid"

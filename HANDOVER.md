@@ -1,5 +1,7 @@
 # Network Guardian · передача проекта и продолжение разработки
 
+**24 декабря 2026 · 2.2A.5**. В `feature/linux-guard` опубликованы изменения по `7f96699` включительно. Локально добавлены [guardian-config и команды ng-linux](docs/CONFIGURATION.md). [221 тест](docs/TESTS.md#configuration) прошёл в трёх режимах. Имена и настройки сохраняются между запусками. Supervisor пока использует собственный сценарий, история не подтверждает владение процессом или состояние сети.
+
 **23 декабря 2026 · 2.2A.4**. Локальная ветка `feature/linux-guard` от `5bb7a21`. [Supervisor](docs/LINUX-ENGINE-SUPERVISOR.md) автоматически обнаруживает завершение собственного Engine и восстанавливает его по таймеру Route Runtime. [196 тестов](docs/TESTS.md#linux-supervisor) прошли в трёх режимах. Команда `ng-linux supervise --json` выдаёт JSON Lines. Сетевых подтверждений и восстановления после перезапуска всей программы нет.
 
 **23 декабря 2026 · 2.2A.3**. В `feature/linux-guard` по `1ba537e` опубликована 2.2A.2. Локально добавлены [наблюдатель и ng-linux](docs/LINUX-RESOURCE-OBSERVER.md). [171 тест](docs/TESTS.md#linux-observer) прошёл в трёх режимах. Реальны собственные Child, их PID и статусы. Группы и операции демонстрации заданы локально. Установки сетевой политики нет.
@@ -56,7 +58,7 @@ Network Guardian — локальный настольный клиент для
 
 ### 2.1. Что исполняется сегодня
 
-Один Cargo workspace с `resolver = "2"` и общим `Cargo.lock` формата 4. В нём два пакета 0.1.0 на Rust 2021 с `publish = false` и `unsafe_code = "forbid"`. Библиотека `guardian-linux` зависит от `guardian`. Только общее ядро используется в симуляторе. Библиотеки, CLI `ng-sim` и `ng-linux`, тесты и два измерителя используют стандартную библиотеку. Все состояния модели находятся в памяти. Нет установленного демона или базы данных.
+Один Cargo workspace с `resolver = "2"` и общим `Cargo.lock` формата 4. Три собственных пакета 0.1.0 на Rust 2021 с `publish = false` и `unsafe_code = "forbid"`. Переносимое хранилище `guardian-config` использует `guardian`. `guardian-linux` использует обе библиотеки и выбирает каталоги XDG. Симулятор зависит только от ядра. Настройки и диагностический снимок разделены. Состояние Runtime остаётся в памяти. Для первого заполнения кеша [зависимостей](docs/THIRD_PARTY.md) на другой машине выполните `cargo fetch --locked` перед офлайн-проверками.
 
 ```text
 ng-sim demo → scenario::issue → Coordinator::command → State конкретного RouteId
@@ -529,7 +531,7 @@ cargo run --release --locked --offline --example model_bench
 cargo run --release --locked --offline --example shapes -- unique 2000
 ```
 
-`bash scripts/concurrency.sh 20` повторяет только серию удержаний из `stress.sh`. Полная сетка `shapes` есть в [TESTS.md](docs/TESTS.md). Скрипты проверок модели запускаются через `bash`. Управление VM через `scripts/lab/lab` описано отдельно в [LAB.md](docs/LAB.md). При появлении внешних зависимостей пересмотреть воспроизводимость `--offline` и реестр компонентов. В текущем срезе не генерировать заново workspace или lock-файл.
+`bash scripts/concurrency.sh 20` повторяет только серию удержаний из `stress.sh`. Полная сетка `shapes` есть в [TESTS.md](docs/TESTS.md). Скрипты проверок модели запускаются через `bash`. Управление VM через `scripts/lab/lab` описано отдельно в [LAB.md](docs/LAB.md). Для нового кеша сначала выполните `cargo fetch --locked`. При изменении зависимостей пересмотрите [реестр компонентов](docs/THIRD_PARTY.md) и [проверяемый граф](scripts/approved-cargo-tree.txt). В текущем срезе не генерировать заново workspace или lock-файл.
 
 <a id="roadmap"></a>
 ## 10. Дорожная карта
@@ -596,7 +598,7 @@ cargo run --release --locked --offline --example shapes -- unique 2000
 
 Готовое первое сообщение для продолжения без сетевых действий.
 
-> Проверь текущую ветку и историю от 5bb7a21. Этап 2.2A.4 в feature/linux-guard добавил автоматическое восстановление собственных Engine. Прочитай AGENTS.md, HANDOVER.md, STATUS, GUARD-CONTRACTS, LINUX-RESOURCE-INVENTORY, LINUX-RESOURCE-OBSERVER, LINUX-ENGINE-SUPERVISOR, TESTS и NEXT-STEPS. Сохраняй ограничения 2.1C и независимость маршрутов. Следуй актуальному заданию владельца.
+> Проверь текущую ветку и историю от 7f96699. Этап 2.2A.5 в feature/linux-guard добавил хранение настроек и управление маршрутами через CLI. Прочитай AGENTS.md, HANDOVER.md, STATUS, GUARD-CONTRACTS, LINUX-RESOURCE-INVENTORY, LINUX-RESOURCE-OBSERVER, LINUX-ENGINE-SUPERVISOR, CONFIGURATION, THIRD_PARTY, TESTS и NEXT-STEPS. Сохраняй ограничения 2.1C и независимость маршрутов. Следуй актуальному заданию владельца.
 
 <a id="index"></a>
 ## 12. Индекс документации и материалов переноса
