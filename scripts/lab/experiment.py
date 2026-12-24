@@ -28,12 +28,22 @@ def interrupted(number, frame):
     raise InterruptedError(f"signal {number}")
 
 
-def setup(stack, tx, rx, left, right):
+def setup(stack, tx, rx, left, right, bridge=False):
     for ns in (tx, rx):
         call("ip", "netns", "add", ns)
         stack.callback(call, "ip", "netns", "del", ns)
         call("ip", "-n", ns, "link", "set", "lo", "up")
     call("ip", "-n", tx, "link", "add", left, "type", "veth", "peer", "name", right, "netns", rx)
+    if bridge:
+        # A second isolated sender can reach the very same receiver and capture.
+        port = "ngp" + RUN[:10]
+        call("ip", "-n", rx, "link", "set", right, "name", port)
+        # Do not let adding/removing the second port change the receiver
+        # MAC and invalidate the control sender's ARP and NDP entries.
+        call("ip", "-n", rx, "link", "add", right, "address", "02:00:00:00:22:07",
+             "type", "bridge")
+        call("ip", "-n", rx, "link", "set", port, "master", right)
+        call("ip", "-n", rx, "link", "set", port, "up")
     for ns, dev, start in ((tx, left, 0), (rx, right, 1)):
         for version, prefix in ((4, "/24"), (6, "/64")):
             for address in ADDRESSES[version][start:1 if start == 0 else 3]:
@@ -212,7 +222,7 @@ def collect(tx, rx, right, table, workload):
                     pcap=base64.b64encode(packets).decode(), ready=True, complete=True)
 
 
-def main(workload=series):
+def main(workload=series, *, bridge=False):
     require(os.geteuid() == 0 and Path("/etc/ng-lab-id").read_text().strip() == IDENTITY
             and call("hostname") == "ng-lab" and call("systemd-detect-virt") == "kvm"
             and re.fullmatch("[0-9a-f]{32}", RUN), "not the confirmed guest")
@@ -225,7 +235,7 @@ def main(workload=series):
         signal.signal(sig, interrupted)
     outcome = None
     with ExitStack() as stack:
-        setup(stack, tx, rx, left, right)
+        setup(stack, tx, rx, left, right, bridge)
         try:
             result = collect(tx, rx, right, table, workload)
         except (InterruptedError, EOFError, TimeoutError) as exc:

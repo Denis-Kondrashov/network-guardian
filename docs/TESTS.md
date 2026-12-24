@@ -1,5 +1,26 @@
 # Проверки Network Guardian
 
+<a id="guard-backend"></a>
+## 2.2A.7 · Linux Guard Backend · 24 декабря 2026
+
+Пройдены **258/258** в debug, release и однопоточном debug. Сохранены 240 прежних тестов. Количество сверено по `cargo test --workspace --all-features --locked --offline -- --list`. Вложенный запуск отдельного теста дочерним процессом повторно не учитывался.
+
+- [15 модульных тестов](../crates/guardian-linux/src/guard_backend/) проверяют идентичность групп, разные поколения, конфликт владельца, повторы, частичную установку, ошибки команд, ограничение вывода и времени, потерю ответа, повторную сверку, долг, лимит записей и разбор JSON политики и сети.
+- [3 интеграционных теста](../crates/guardian-linux/tests/guard_backend.rs) проверяют границу Service, отмену, доступность Coordinator во время обработки принятого ответа и отказ при некорректной идентичности гостя.
+- Успешны fmt, metadata, tree, check, Clippy с `-D warnings`, build, `check.sh` с утверждённым графом, 70 дополнительными TCP-проверками и демо. `stress.sh` дал ещё 700 TCP и 20 проверок зависания. Отдельный `concurrency.sh` прошёл 20 раундов.
+- [9 новых тестов Python](../scripts/lab/test_guard.py) проверяют положительный контроль и отказы при пропусках, чужом владельце, подмене результата, запрещённом кадре, смене MAC и отсутствии нового процесса. Всего **156/156**. Пройдены компиляция исходников Python, Bash -n и ShellCheck. Песочница ограничивала временные пути и TCP loopback. Полные запуски выполнены с доступом к localhost и проверенным локальным qemu-img.
+- [Одноразовый KVM и измерения A–G](LINUX-GUARD-BACKEND.md#практическая-проверка) проверяют тот же Rust-адаптер. Итоговый архив `5a36fd2a96b24a8dbfb1aa35ac37202d` повторно разобран с совпадением summary.json. Первая матрица исключена после потери контроля при смене MAC моста. Прежние серии KVM 2.1A–2.1C в этот запуск не входили.
+
+Целевые проверки без VM после [настройки локальных инструментов](LAB.md#local-env)
+
+```bash
+cargo test -p guardian-linux --locked --offline --lib guard_backend
+cargo test -p guardian-linux --locked --offline --test guard_backend
+python3 -B -m unittest discover -s scripts/lab -v
+shellcheck scripts/*.sh scripts/lab/lab
+for f in scripts/*.sh scripts/lab/lab; do bash -n "$f"; done
+```
+
 <a id="configured-supervisor"></a>
 ## 2.2A.6 · Supervisor из пользовательского профиля · 24 декабря 2026
 

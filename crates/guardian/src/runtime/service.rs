@@ -81,6 +81,10 @@ impl Context<'_> {
 
 pub trait Adapter: Send + 'static {
     fn execute(&mut self, work: Work, ctx: &Context<'_>) -> Result<Inventory, Error>;
+
+    /// Runs on the same route executor, outside the model lock. None means
+    /// the guard reply was superseded or rejected, never a successful effect.
+    fn guard_completed(&mut self, _work: Work, _status: Option<GuardStatus>, _now: u64) {}
 }
 impl Adapter for Inventory {
     fn execute(&mut self, w: Work, ctx: &Context<'_>) -> Result<Self, Error> {
@@ -173,7 +177,20 @@ impl Service {
                             };
                             // If a newer command won, its Inspect runs on this same
                             // executor after the old effect, before any new admission.
-                            let _ = c.complete(work, report);
+                            let accepted = c.complete(work, report).is_ok();
+                            if let Some(binding) = work.binding {
+                                let now = c.now;
+                                let status = c
+                                    .guard(id, binding.group)
+                                    .ok()
+                                    .flatten()
+                                    .filter(|s| accepted && s.work == Some(work));
+                                drop(c);
+                                let _ =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        adapter.guard_completed(work, status, now);
+                                    }));
+                            }
                         }
                     })
                     .map_err(|_| Error::Executor)?,
