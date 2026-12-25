@@ -232,3 +232,87 @@ fn foreground_reports_app_only_reload_without_changing_the_engine() {
     s.send("quit");
     s.finish();
 }
+
+#[test]
+fn application_commands_separate_saved_records_from_unknown_membership() {
+    let h = Home::new();
+    h.edit(&[
+        "app",
+        "add",
+        "Editor",
+        "--route",
+        "Берлин",
+        "--path",
+        "/opt/test/editor",
+    ]);
+    let mut s = h.run();
+    s.send("apps");
+    let rows = s.event("Apps");
+    let a = &rows["applications"][0];
+    assert_eq!(a["assignment"]["observed"], "Unknown");
+    assert_eq!(a["assignment"]["desired"]["Strict"], 1);
+    assert_eq!(a["instances"], serde_json::json!([]));
+    s.send("app status 1");
+    assert_eq!(s.event("AppStatus")["applications"][0], *a);
+    s.send("groups");
+    assert_eq!(s.event("Groups")["groups"], serde_json::json!([]));
+    for cmd in [
+        "app status 2",
+        "group status 1",
+        "group tree 7",
+        "group tree -1",
+        "app status text",
+        "group start 1",
+    ] {
+        s.send(cmd);
+        assert!(s.event("Error")["message"].is_string());
+    }
+    h.edit(&["route", "disable", "Берлин"]);
+    s.send("reload");
+    let row = s.event("Status");
+    assert_eq!(row["managed_groups"], 0);
+    assert_eq!(row["network_ready"], false);
+    s.send("apps");
+    assert_eq!(
+        s.event("Apps")["applications"][0]["assignment"]["desired"]["RouteDisabled"],
+        1
+    );
+    s.send("help");
+    assert!(s.event("Help")["message"]
+        .as_str()
+        .unwrap()
+        .contains("group tree ID"));
+    s.send("quit");
+    s.finish();
+}
+
+#[test]
+fn text_client_reports_unknown_and_missing_groups() {
+    let h = Home::new();
+    h.edit(&[
+        "app",
+        "add",
+        "Editor",
+        "--route",
+        "Берлин",
+        "--path",
+        "/opt/test/editor",
+    ]);
+    let mut child = h
+        .cmd()
+        .args(["run", "--local-engine"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(
+        child.stdin.take().unwrap(),
+        "apps\napp status 1\ngroups\ngroup tree 1\nquit"
+    )
+    .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("Editor → Берлин") && text.contains("наблюдение Unknown"));
+    assert!(text.contains("групп 0") && text.contains("Неизвестный ID группы"));
+}

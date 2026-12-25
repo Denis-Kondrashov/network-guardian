@@ -69,7 +69,9 @@ cargo run --locked --offline --bin ng-linux -- run --local-engine
 cargo run --locked --offline --bin ng-linux -- run --local-engine --json
 ```
 
-Внутри сеанса доступны `status`, `status ID`, `start ID`, `stop ID`, `restart ID`, `reload`, `help` и `quit`. Во втором терминале с теми же XDG можно менять маршруты обычными командами `ng-linux route`. Введите `reload` в первом терминале для применения правок. Временная остановка сохраняется при переименовании. Для постоянного отключения используйте `route disable NAME`.
+[Управление приложениями](docs/APPLICATION-MANAGEMENT.md) добавляет `apps`, `app status ID`, `groups`, `group status ID` и `group tree ID`. Локально список групп пуст. Доверенные деревья можно запускать только в одноразовой лаборатории.
+
+Для маршрутов доступны `status`, `status ID`, `start ID`, `stop ID`, `restart ID`, `reload`, `help` и `quit`. Во втором терминале с теми же XDG можно менять маршруты обычными командами `ng-linux route`. Введите `reload` в первом терминале для применения правок. Временная остановка сохраняется при переименовании. Для постоянного отключения используйте `route disable NAME`.
 
 Запускаются только собственные помощники без сети. Рабочий VPN не создаётся. [Пошаговый пример с четырьмя маршрутами и двумя терминалами](docs/CONFIGURED-SUPERVISOR.md).
 

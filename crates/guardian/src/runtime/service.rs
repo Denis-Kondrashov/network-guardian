@@ -3,7 +3,7 @@
 use super::*;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    Mutex, MutexGuard,
+    Condvar, Mutex, MutexGuard,
 };
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -29,6 +29,9 @@ struct Shared {
     clock: Clock,
     model: Mutex<Coordinator>,
     closing: AtomicBool,
+    changed: Condvar,
+    trees_only: bool,
+    wakeups: AtomicU64,
 }
 
 impl Shared {
@@ -51,11 +54,56 @@ impl Shared {
             return Err(Error::Executor);
         }
         let mut c = self.model.lock().map_err(|_| Error::Executor)?;
+        if self.closing.load(Ordering::Acquire) {
+            return Err(Error::Executor);
+        }
         let now = self.clock.now();
         if now > c.now {
             Self::tick(&mut c, now);
+            self.changed.notify_all();
         }
         Ok(c)
+    }
+
+    fn update<T>(&self, f: impl FnOnce(&mut Coordinator) -> Result<T, Error>) -> Result<T, Error> {
+        let mut c = self.lock()?;
+        let result = f(&mut c);
+        // An error can still cancel work or leave cleanup pending.
+        self.changed.notify_all();
+        result
+    }
+
+    fn wait_for_work(&self, id: RouteId, last: Option<Work>) -> Option<Work> {
+        loop {
+            let c = self.lock().ok()?;
+            if let Some(work) = c.state(id).ok()?.work.filter(|w| Some(*w) != last) {
+                return Some(work);
+            }
+            drop(self.changed.wait(c).ok()?);
+            self.wakeups.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn timers(&self) {
+        while let Ok(c) = self.lock() {
+            let next = c.routes.values().filter_map(State::next_deadline).min();
+            let Some(due) = next else {
+                if self.changed.wait(c).is_err() {
+                    break;
+                }
+                self.wakeups.fetch_add(1, Ordering::Relaxed);
+                continue;
+            };
+            let wait = match &self.clock {
+                Clock::Live(epoch) => Duration::from_secs(due).saturating_sub(epoch.elapsed()),
+                // An externally advanced atomic clock has no notification channel.
+                Clock::Manual(_) => POLL,
+            };
+            if self.changed.wait_timeout(c, wait).is_err() {
+                break;
+            }
+            self.wakeups.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -95,9 +143,22 @@ impl Adapter for Inventory {
     }
 }
 
-pub struct Service {
+/// A non-owning command endpoint. Shutdown of the owner invalidates all clones.
+#[derive(Clone)]
+pub struct ServiceClient {
     shared: Arc<Shared>,
+}
+
+pub struct Service {
+    client: ServiceClient,
     threads: Vec<JoinHandle<()>>,
+}
+
+impl std::ops::Deref for Service {
+    type Target = ServiceClient;
+    fn deref(&self) -> &Self::Target {
+        &self.client
+    }
 }
 
 impl Service {
@@ -136,90 +197,140 @@ impl Service {
             }
         }
         let routes: Vec<_> = c.routes.keys().copied().collect();
+        let trees_only = c.specs.is_empty();
         let mut service = Self {
-            shared: Arc::new(Shared {
-                clock,
-                model: Mutex::new(c),
-                closing: AtomicBool::new(false),
-            }),
+            client: ServiceClient {
+                shared: Arc::new(Shared {
+                    clock,
+                    model: Mutex::new(c),
+                    closing: AtomicBool::new(false),
+                    changed: Condvar::new(),
+                    trees_only,
+                    wakeups: AtomicU64::new(0),
+                }),
+            },
             threads: Vec::new(),
         };
-        for id in routes {
-            let shared = service.shared.clone();
-            let mut adapter = factory(id);
-            service.threads.push(
-                thread::Builder::new()
-                    .spawn(move || {
-                        // An unrelated response leaves the current work pending
-                        // until timeout. Never repeat its effect on every poll.
-                        let mut last = None;
-                        while !shared.closing.load(Ordering::Acquire) {
-                            let work = match shared.lock() {
-                                Ok(c) => c.state(id).ok().and_then(|s| s.work),
-                                Err(_) => break,
-                            };
-                            let Some(work) = work.filter(|w| Some(*w) != last) else {
-                                thread::park_timeout(POLL);
-                                continue;
-                            };
-                            last = Some(work);
-                            let ctx = Context {
-                                shared: &shared,
-                                work,
-                            };
-                            let report =
-                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    adapter.execute(work, &ctx)
-                                }))
-                                .unwrap_or(Err(Error::Executor));
-                            let Ok(mut c) = shared.lock() else {
-                                break;
-                            };
-                            // If a newer command won, its Inspect runs on this same
-                            // executor after the old effect, before any new admission.
-                            let accepted = c.complete(work, report).is_ok();
-                            if let Some(binding) = work.binding {
-                                let now = c.now;
-                                let status = c
-                                    .guard(id, binding.group)
-                                    .ok()
-                                    .flatten()
-                                    .filter(|s| accepted && s.work == Some(work));
-                                drop(c);
-                                let _ =
-                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                        adapter.guard_completed(work, status, now);
-                                    }));
-                            }
-                        }
-                    })
-                    .map_err(|_| Error::Executor)?,
-            );
-        }
         let shared = service.shared.clone();
         service.threads.push(
             thread::Builder::new()
+                .spawn(move || shared.timers())
+                .map_err(|_| Error::Executor)?,
+        );
+        for id in routes {
+            service.executor(id, factory(id))?;
+        }
+        Ok(service)
+    }
+
+    fn executor(&mut self, id: RouteId, mut adapter: Box<dyn Adapter>) -> Result<(), Error> {
+        let shared = self.shared.clone();
+        self.threads.push(
+            thread::Builder::new()
                 .spawn(move || {
-                    while !shared.closing.load(Ordering::Acquire) {
-                        if shared.lock().is_err() {
+                    // An unrelated response leaves the current work pending
+                    // until timeout. Never repeat its effect after a wake.
+                    let mut last = None;
+                    while let Some(work) = shared.wait_for_work(id, last) {
+                        last = Some(work);
+                        let ctx = Context {
+                            shared: &shared,
+                            work,
+                        };
+                        let report = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            adapter.execute(work, &ctx)
+                        }))
+                        .unwrap_or(Err(Error::Executor));
+                        let Ok(mut c) = shared.lock() else {
                             break;
+                        };
+                        // If a newer command won, its Inspect runs on this same
+                        // executor after the old effect, before any new admission.
+                        let accepted = c.complete(work, report).is_ok();
+                        shared.changed.notify_all();
+                        if let Some(binding) = work.binding {
+                            let now = c.now;
+                            let status = c
+                                .guard(id, binding.group)
+                                .ok()
+                                .flatten()
+                                .filter(|s| accepted && s.work == Some(work));
+                            drop(c);
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                adapter.guard_completed(work, status, now);
+                            }));
                         }
-                        thread::park_timeout(POLL);
                     }
                 })
                 .map_err(|_| Error::Executor)?,
         );
-        Ok(service)
+        Ok(())
+    }
+
+    /// Empty deferred coordinator. No server, transport, grant or synthetic Docker rule.
+    pub fn trees() -> Result<Self, Error> {
+        let source = std::fs::File::open("/dev/urandom").map_err(|_| Error::SessionExhausted)?;
+        let core = Coordinator::from_parts(policy::Rules::engine_only(), vec![], vec![], source)?;
+        Self::start(core, Clock::Live(Instant::now()), |_| unreachable!())
+    }
+
+    /// Publish admissions for future roots only. Existing slots and guard debt
+    /// survive removal. On spawn failure extra empty slots are safe to reuse.
+    pub fn configure_trees(
+        &mut self,
+        routes: BTreeSet<RouteId>,
+        apps: BTreeMap<App, RouteId>,
+        mut factory: impl FnMut(RouteId) -> Box<dyn Adapter>,
+    ) -> Result<(), Error> {
+        if !self.shared.trees_only
+            || routes.contains(&RouteId('\0'))
+            || apps
+                .iter()
+                .any(|(a, r)| !matches!(a, App::TreeRoot(n) if *n != 0) || !routes.contains(r))
+        {
+            return Err(Error::Unsupported);
+        }
+        let rules = Arc::new(policy::Rules::tree_rules(apps));
+        for route in routes {
+            let mut c = self.shared.lock()?;
+            if c.routes.contains_key(&route) {
+                continue;
+            }
+            let state = State::new(c.version.session, route, std::net::Ipv4Addr::UNSPECIFIED);
+            c.routes.insert(route, state);
+            c.guards.insert(route, Guards::default());
+            drop(c);
+            if let Err(e) = self.executor(route, factory(route)) {
+                let mut c = self.shared.lock()?;
+                c.routes.remove(&route);
+                c.guards.remove(&route);
+                return Err(e);
+            }
+        }
+        let mut c = self.shared.lock()?;
+        c.rules = rules;
+        Ok(())
+    }
+
+    pub fn client(&self) -> ServiceClient {
+        self.client.clone()
+    }
+
+    /// Returns from executor and timer waits, including spurious wakes.
+    pub fn wakeups(&self) -> u64 {
+        self.shared.wakeups.load(Ordering::Relaxed)
     }
 
     pub fn executors(&self) -> usize {
         self.threads
             .iter()
-            .take(self.threads.len().saturating_sub(1))
+            .skip(1)
             .filter(|t| !t.is_finished())
             .count()
     }
+}
 
+impl ServiceClient {
     pub fn command(&self, id: u64, expected: Version, action: Action) -> Result<(), Error> {
         if let Action::Replace(candidate) = action {
             let (old, servers, specs) = {
@@ -236,15 +347,20 @@ impl Service {
                 return Err(Error::StaleVersion);
             }
             c.accept(id, expected, None)?;
-            return c.swap(rules, changed);
+            let result = c.swap(rules, changed);
+            self.shared.changed.notify_all();
+            return result;
         }
-        self.shared.lock()?.command(id, expected, action)
+        self.shared.update(|c| c.command(id, expected, action))
     }
 
     pub fn version(&self) -> Result<Version, Error> {
         Ok(self.shared.lock()?.version())
     }
     pub fn register(&self, id: ProcessId, app: App, origin: Origin) -> Result<(), Error> {
+        if self.shared.trees_only && !matches!(origin, Origin::Child(_)) {
+            return Err(Error::Unsupported);
+        }
         self.shared.lock()?.register(id, app, origin)
     }
     /// Register only a currently assigned root. A waiting, unbound gate
@@ -254,13 +370,24 @@ impl Service {
         if !c.rules.assigned(app, route) {
             return Err(Error::UnknownOwner);
         }
+        if self.shared.trees_only {
+            return c.processes.register_pinned(id, app, route);
+        }
         c.register(id, app, Origin::Controlled)
+    }
+
+    pub fn exec_tree_child(&self, id: ProcessId, app: App) -> Result<(), Error> {
+        self.shared.lock()?.processes.exec_tree_child(id, app)
     }
 
     /// Current policy and lineage only, independent of transport availability.
     pub fn tree_assignment(&self, id: ProcessId) -> Result<(Group, RouteId), Error> {
+        self.tree_member(id).map(|(_, group, route)| (group, route))
+    }
+
+    pub fn tree_member(&self, id: ProcessId) -> Result<(App, Group, RouteId), Error> {
         let c = self.shared.lock()?;
-        c.processes.tree_assignment(&c.rules, id)
+        c.processes.tree_member(&c.rules, id)
     }
 
     pub fn exit(&self, id: ProcessId) -> Result<(), Error> {
@@ -275,10 +402,11 @@ impl Service {
         binding: Binding,
         operation: Operation,
     ) -> Result<(), Error> {
-        self.shared.lock()?.request_guard(id, binding, operation)
+        self.shared
+            .update(|c| c.request_guard(id, binding, operation))
     }
     pub fn revoke(&self, id: RouteId) -> Result<(), Error> {
-        self.shared.lock()?.revoke(id)
+        self.shared.update(|c| c.revoke(id))
     }
     pub fn state(&self, id: RouteId) -> Result<State, Error> {
         self.shared.lock()?.state(id).copied()
@@ -287,21 +415,26 @@ impl Service {
         Ok(self.shared.lock()?.decide(flow))
     }
     pub fn begin_probe(&self, id: RouteId) -> Result<Token, Error> {
-        self.shared.lock()?.begin_probe(id)
+        self.shared.update(|c| c.begin_probe(id))
     }
     pub fn finish_probe(&self, t: Token, p: Probe) -> Result<(), Error> {
-        self.shared.lock()?.finish_probe(t, p)
+        self.shared.update(|c| c.finish_probe(t, p))
     }
     pub fn fault(&self, i: Instance, f: Fault) -> Result<(), Error> {
-        self.shared.lock()?.fault(i, f)
+        self.shared.update(|c| c.fault(i, f))
     }
     pub fn resource_lost(&self, i: Instance, f: Fault) -> Result<(), Error> {
-        self.shared.lock()?.resource_lost(i, f)
+        self.shared.update(|c| c.resource_lost(i, f))
     }
-
+}
+impl Service {
     /// Caller-owned shutdown, outside control. Rust cannot kill arbitrary threads.
     pub fn shutdown(&mut self, limit: Duration) -> Result<(), Error> {
-        self.shared.closing.store(true, Ordering::Release);
+        {
+            let _lock = self.shared.model.lock().unwrap_or_else(|e| e.into_inner());
+            self.shared.closing.store(true, Ordering::Release);
+            self.shared.changed.notify_all();
+        }
         let start = Instant::now();
         while self.threads.iter().any(|t| !t.is_finished()) {
             if start.elapsed() >= limit {

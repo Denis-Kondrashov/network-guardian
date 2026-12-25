@@ -30,3 +30,6 @@ pub use configured::*;
 pub mod guard_backend;
 
 pub mod process_group;
+
+pub mod management;
+pub use management::ApplicationManager;

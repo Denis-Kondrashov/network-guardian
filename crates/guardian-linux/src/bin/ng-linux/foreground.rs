@@ -1,5 +1,5 @@
 use guardian_linux::{
-    user_store, ConfiguredSupervisor, EnginePhase, EngineStatus, RouteStatus, EVENT_CAPACITY,
+    user_store, ApplicationManager, EnginePhase, EngineStatus, RouteStatus, EVENT_CAPACITY,
 };
 use serde_json::{json, Value};
 use std::{
@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-const HELP: &str = "status [ID] | start ID | stop ID | restart ID | reload | help | quit";
+const HELP: &str = "apps | app status ID | groups | group status ID | group tree ID | status [ID] | start ID | stop ID | restart ID | reload | help | quit";
 const LOCAL: &str =
     "Локальный режим. Используются только помощники проекта. Сетевая защита не активирована.";
 
@@ -65,21 +65,38 @@ impl<W: Write> Output<'_, W> {
         }
     }
 
-    fn status(&mut self, app: &ConfiguredSupervisor, one: Option<RouteStatus>) -> io::Result<()> {
+    fn status(&mut self, app: &ApplicationManager, one: Option<RouteStatus>) -> io::Result<()> {
         let rows = if let Some(row) = one {
             vec![row]
         } else {
-            app.summary()?.routes
+            app.engines().routes()?
         };
         let revision = app.revision();
+        let groups = app.groups();
+        let pending: Vec<_> = app.pending().iter().map(|k| k.number()).collect();
+        let debt = groups.iter().filter(|g| g.cleanup_pending).count();
         if self.json {
             return self.send("Status",json!({"revision":revision,
-                "history_error":app.history_error(),"routes":rows.iter().map(route).collect::<Vec<_>>()}));
+                "guard_revision":app.guard_revision(),"unconfirmed_revision":app.engines().unconfirmed_revision(),"reload_error":app.reload_error(),
+                "managed_groups":groups.len(),"pending":pending,"cleanup_pending":debt,
+                "transport_ready":false,"network_ready":false,
+                "history_error":app.engines().history_error(),"routes":rows.iter().map(route).collect::<Vec<_>>()}));
         }
         writeln!(
             self.out,
             "Ревизия {revision} · запусков / завершений / аварий / восстановлений"
         )?;
+        writeln!(
+            self.out,
+            "Групп {} · ожидают {pending:?} · долг {debt} · транспорт и сеть не готовы",
+            groups.len()
+        )?;
+        if let Some(id) = app.engines().unconfirmed_revision() {
+            writeln!(self.out, "Ревизия {id} ожидает сверки")?;
+        }
+        if let Some(error) = app.reload_error() {
+            writeln!(self.out, "Ошибка reload · {error}")?;
+        }
         writeln!(
             self.out,
             "ID   Имя               Вкл   Авто  Цель     Процесс    PID     Покол.  Счётчики"
@@ -122,9 +139,9 @@ impl<W: Write> Output<'_, W> {
         Ok(())
     }
 
-    fn events(&mut self, app: &ConfiguredSupervisor) -> io::Result<()> {
+    fn events(&mut self, app: &ApplicationManager) -> io::Result<()> {
         for _ in 0..EVENT_CAPACITY {
-            let Some((id, e)) = app.next_event(Duration::ZERO)? else {
+            let Some((id, e)) = app.engines().next_event(Duration::ZERO)? else {
                 break;
             };
             let kind = format!("{:?}", e.kind);
@@ -146,7 +163,7 @@ impl<W: Write> Output<'_, W> {
                 )?;
             }
         }
-        let lost = app.take_dropped();
+        let lost = app.engines().take_dropped();
         if lost > 0 {
             self.message("EventsLost", &format!("Пропущено событий {lost}"))?;
             self.status(app, None)?;
@@ -154,14 +171,22 @@ impl<W: Write> Output<'_, W> {
         self.out.flush()
     }
 
-    fn command(&mut self, app: &mut ConfiguredSupervisor, line: &str) -> io::Result<bool> {
+    fn command(&mut self, app: &mut ApplicationManager, line: &str) -> io::Result<bool> {
         let words: Vec<_> = line.split_whitespace().collect();
         let result = match words.as_slice() {
             [] => return Ok(true),
             ["quit"] => return Ok(false),
             ["help"] => return self.message("Help", HELP).map(|_| true),
             ["status"] => return self.status(app, None).map(|_| true),
-            ["reload"] => match app.reload_report() {
+            ["app" | "apps" | "group" | "groups", ..] => {
+                match super::management::render(app, &words) {
+                    Ok((event, data, _)) if self.json => self.send(event, data)?,
+                    Ok((_, _, text)) => writeln!(self.out, "{text}")?,
+                    Err(e) => self.message("Error", &e)?,
+                }
+                return Ok(true);
+            }
+            ["reload"] => match app.reload() {
                 Ok(report) => {
                     if self.json {
                         self.send(
@@ -187,10 +212,10 @@ impl<W: Write> Output<'_, W> {
             },
             [cmd, id] => match id.parse::<u32>() {
                 Ok(id) => match *cmd {
-                    "start" => app.start(id),
-                    "stop" => app.stop(id),
-                    "restart" => app.restart(id),
-                    "status" => app.status(id),
+                    "start" => app.engines().start(id),
+                    "stop" => app.engines().stop(id),
+                    "restart" => app.engines().restart(id),
+                    "status" => app.engines().status(id),
                     _ => Err(io::Error::other(HELP)),
                 },
                 _ => Err(io::Error::other("Ожидается числовой ID")),
@@ -206,12 +231,12 @@ impl<W: Write> Output<'_, W> {
 }
 
 pub fn run(exe: &Path, out: &mut impl Write, json: bool) -> io::Result<()> {
-    let mut app = ConfiguredSupervisor::local(user_store()?, exe)?;
+    let mut app = ApplicationManager::local(user_store()?, exe)?;
     let mut ui = Output { out, json };
     if json {
         ui.send(
             "Local",
-            json!({"revision":app.revision(),"previous_history":app.previous_history()}),
+            json!({"revision":app.revision(),"previous_history":app.engines().previous_history()}),
         )?;
     } else {
         ui.message("Local", LOCAL)?;
@@ -243,8 +268,8 @@ pub fn run(exe: &Path, out: &mut impl Write, json: bool) -> io::Result<()> {
             })?;
     let mut warning = None;
     loop {
-        if app.history_error() != warning {
-            warning = app.history_error();
+        if app.engines().history_error() != warning {
+            warning = app.engines().history_error();
             ui.message(
                 "History",
                 warning.as_deref().unwrap_or("Запись истории возобновлена"),
@@ -265,7 +290,7 @@ pub fn run(exe: &Path, out: &mut impl Write, json: bool) -> io::Result<()> {
         .join()
         .map_err(|_| io::Error::other("Ошибка потока ввода"))??;
     app.shutdown()?;
-    let end = app.summary()?;
+    let end = app.summary()?.engines;
     ui.events(&app)?;
     if json {
         ui.send(
@@ -274,7 +299,7 @@ pub fn run(exe: &Path, out: &mut impl Write, json: bool) -> io::Result<()> {
                 "routes":end.routes.iter().map(route).collect::<Vec<_>>(),"history_error":end.history_error}),
         )
     } else {
-        if let Some(e) = app.history_error() {
+        if let Some(e) = app.engines().history_error() {
             ui.message("History", &e)?;
         }
         ui.message(

@@ -297,3 +297,84 @@ fn application_changes_keep_engines_and_manual_stop_and_report_diffs() {
     );
     assert_eq!(app.status(1).unwrap().engine.status.pid, live[0].pid);
 }
+
+#[test]
+fn local_manager_loads_real_intent_but_never_executes_a_selector() {
+    use guardian_config::{
+        AppChange, ApplicationId, ApplicationState, DesiredAssignment, ObservedAssignment, Selector,
+    };
+    use guardian_linux::{process_group::GroupError, ApplicationManager};
+    let f = Fixture::new(&["one", "two"]);
+    let id = ApplicationId(1);
+    let mut m = ApplicationManager::local(f.1.clone(), Path::new(EXE)).unwrap();
+    let first = phase(m.engines(), 1, EnginePhase::Running);
+    assert!(m.applications().is_empty());
+    f.1.change(Application(AppChange::Add {
+        name: "Editor",
+        route: "one",
+        selector: Selector::Linux {
+            path: "/run/ngtree-test/tree_probe".into(),
+        },
+    }))
+    .unwrap();
+    assert_eq!(m.reload().unwrap().changed_applications, [id]);
+    assert_eq!(m.prepare(id), Err(GroupError::Scope));
+    let row = m.application(id).unwrap();
+    assert_eq!(row.last_error, Some(GroupError::Scope));
+    assert_eq!(row.assignment.observed, ObservedAssignment::Unknown);
+    assert_eq!(row.assignment.state, ApplicationState::Unknown);
+    assert!(m.running().is_empty() && m.pending().is_empty());
+    f.1.change(Application(AppChange::Rename("Editor", "Studio")))
+        .unwrap();
+    f.1.change(Rename("one", "Europe")).unwrap();
+    m.reload().unwrap();
+    let renamed = m.application(id).unwrap();
+    assert_eq!(renamed.name, "Studio");
+    assert_eq!(renamed.route_name.as_deref(), Some("Europe"));
+    assert_eq!(m.engines().status(1).unwrap().engine.status.pid, first.pid);
+    f.1.change(Application(AppChange::SetRoute("Studio", "two")))
+        .unwrap();
+    f.1.change(Enable("two", false)).unwrap();
+    m.reload().unwrap();
+    assert_eq!(
+        m.application(id).unwrap().assignment.desired,
+        DesiredAssignment::RouteDisabled(2)
+    );
+    f.1.change(Enable("two", true)).unwrap();
+    m.reload().unwrap();
+    assert_eq!(
+        m.application(id).unwrap().assignment.desired,
+        DesiredAssignment::Strict(2)
+    );
+    assert!(!m.reload().unwrap().changed);
+    f.1.change(Application(AppChange::Remove("Studio")))
+        .unwrap();
+    m.reload().unwrap();
+    assert!(m.application(id).is_none());
+    m.shutdown().unwrap();
+    assert_eq!(m.prepare(id), Err(GroupError::Cancelled));
+    let summary = m.summary().unwrap();
+    assert!(!summary.transport_ready && !summary.network_ready && summary.guard_revision.is_none());
+    assert_eq!(summary.engines.resources, 0);
+}
+
+#[test]
+fn failed_reload_preserves_accepted_revision_and_is_diagnosable() {
+    let f = Fixture::new(&["one"]);
+    let mut app = guardian_linux::ApplicationManager::local(f.1.clone(), Path::new(EXE)).unwrap();
+    let old = f.1.load().unwrap();
+    let current = f.1.change(Rename("one", "new")).unwrap();
+    app.reload().unwrap();
+    let pid = phase(app.engines(), 1, EnginePhase::Running).pid;
+    for invalid in ["[".to_string(), old.to_toml().unwrap()] {
+        fs::write(f.1.config_path(), invalid).unwrap();
+        assert!(app.reload().is_err());
+        let s = app.summary().unwrap();
+        assert!(s.reload_error.is_some());
+        assert_eq!(s.engines.revision, current.revision);
+        assert_eq!(s.engines.routes[0].engine.status.pid, pid);
+    }
+    fs::write(f.1.config_path(), current.to_toml().unwrap()).unwrap();
+    assert!(!app.reload().unwrap().changed);
+    assert!(app.reload_error().is_none());
+}

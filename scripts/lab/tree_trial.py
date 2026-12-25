@@ -15,7 +15,7 @@ HERE = Path(__file__).parent
 INPUTS = ("guest.json", "management.pcap")
 
 
-def experiment(root, identity, session, directory):
+def experiment(root, identity, session, directory, *, applications=False):
     observe.check_network(root, session)
     binaries, digest = {}, {}
     for name in ("tree_probe", "tree_leaf"):
@@ -25,7 +25,7 @@ def experiment(root, identity, session, directory):
         digest[name] = storage.digest(path)
 
     def bundle(run, vm, fault):
-        extra = f"BINARIES={binaries!r}\nSHA={digest!r}\n" + (HERE/"tree_guest.py").read_text()
+        extra = f"APPS={applications!r}\nBINARIES={binaries!r}\nSHA={digest!r}\n" + (HERE/"tree_guest.py").read_text()
         return observe.controller(run, vm, extra=extra)
 
     observe.marker(root, session, "begin")
@@ -35,18 +35,18 @@ def experiment(root, identity, session, directory):
     return digest
 
 
-def analyze(directory, frames):
+def analyze(directory, frames, evaluator=None):
     checks = storage.unique_json((directory/"checksums.json").read_text())
     require(checks == {key: storage.digest(directory/key) for key in INPUTS}, "archive changed")
     management = evidence.management(directory.name, list(evidence.packets(frames)))
     guest = storage.unique_json((directory/"guest.json").read_text())
-    return dict(management=management, **evaluate(directory.name, guest))
+    return dict(management=management, **(evaluator or evaluate)(directory.name, guest))
 
 
-def finish(directory, digest, frames):
+def finish(directory, digest, frames, evaluator=None):
     storage.atomic(directory / "checksums.json", json.dumps(
         {key: storage.digest(directory/key) for key in INPUTS}, indent=2))
-    result = analyze(directory, frames)
+    result = analyze(directory, frames, evaluator)
     require(result["sha"] == digest, "wrong product binaries")
     storage.atomic(directory / "summary.json", json.dumps(result, indent=2))
     print(json.dumps(result, indent=2))

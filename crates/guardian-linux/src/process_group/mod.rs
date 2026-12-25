@@ -9,7 +9,7 @@ use guardian::{
     adapters::Work,
     domain::{App, Error, Group, Instance, Operation, Origin, ProcessId, RouteId},
     guard::{Binding, GuardState},
-    runtime::Service,
+    runtime::{Service, ServiceClient},
 };
 use membership::{identity, Leaf, Task};
 use std::{
@@ -110,9 +110,16 @@ impl GroupSnapshot {
     }
 }
 
-pub struct ManagedProcessGroup<'a> {
+#[derive(Clone, Copy)]
+pub(crate) struct Helpers {
+    pub apps: [App; 2],
+    pub files: [KernelId; 2],
+}
+
+pub struct ManagedProcessGroup {
     guest: DisposableGuest,
-    service: &'a Service,
+    service: ServiceClient,
+    helpers: Option<Helpers>,
     reports: GuardReports,
     app: App,
     leaf: Leaf,
@@ -165,17 +172,34 @@ fn phase(root_exited: bool, root_present: bool, count: usize, started: bool) -> 
     })
 }
 
-impl<'a> ManagedProcessGroup<'a> {
+impl ManagedProcessGroup {
     /// Reserve a real Child. Until launch it can only join its own leaf,
     /// wait for the namespace descriptor or exit.
     pub fn prepare(
         guest: DisposableGuest,
-        service: &'a Service,
+        service: &Service,
         reports: GuardReports,
         route: RouteId,
         app: App,
         generation: u64,
     ) -> Result<Self> {
+        Self::reserve(guest, service, reports, route, app, generation, None)
+    }
+
+    pub(crate) fn reserve(
+        guest: DisposableGuest,
+        service: &Service,
+        reports: GuardReports,
+        route: RouteId,
+        app: App,
+        generation: u64,
+        helpers: Option<Helpers>,
+    ) -> Result<Self> {
+        if let Some(h) = helpers {
+            if !h.apps.contains(&app) || helper::verify_files(&guest)? != h.files {
+                return Err(GroupError::Conflict);
+            }
+        }
         if generation == 0 {
             return Err(GroupError::Stale);
         }
@@ -233,7 +257,8 @@ impl<'a> ManagedProcessGroup<'a> {
         };
         Ok(Self {
             guest,
-            service,
+            service: service.client(),
+            helpers,
             reports,
             app,
             leaf,
@@ -281,7 +306,17 @@ impl<'a> ManagedProcessGroup<'a> {
         task.registered = true;
         let pin = self.confirm(Operation::Guard)?;
         self.snapshot.phase = GroupPhase::Starting;
-        self.lanes[0].write_all(b"E")?;
+        let leaf = self.helpers.is_some_and(|h| h.apps[1] == self.app);
+        if let Some(h) = self.helpers {
+            if helper::verify_files(&self.guest)? != h.files {
+                return Err(GroupError::Conflict);
+            }
+            self.tasks[0]
+                .as_mut()
+                .ok_or(GroupError::EarlyExit)?
+                .executable = h.files[usize::from(leaf)];
+        }
+        self.lanes[0].write_all(if leaf { b"L" } else { b"E" })?;
         self.lanes[0].write_all(&std::process::id().to_be_bytes())?;
         self.lanes[0].write_all(&pin.as_raw_fd().to_be_bytes())?;
         self.ready(0)?;
@@ -356,6 +391,7 @@ impl<'a> ManagedProcessGroup<'a> {
             self.observe()?;
             self.check_current()?;
             self.slot(parent)?;
+            self.verify_helpers()?;
             self.lanes[lane].write_all(b"S")?;
             let mut pid = [0; 4];
             self.lanes[lane].read_exact(&mut pid)?;
@@ -369,7 +405,8 @@ impl<'a> ManagedProcessGroup<'a> {
             task.verify(&self.leaf, self.snapshot.network)?;
             let id = task.id;
             self.tasks.push(Some(task));
-            self.service.register(id, self.app, Origin::Child(parent))?;
+            let app = self.helpers.map_or(self.app, |h| h.apps[0]);
+            self.service.register(id, app, Origin::Child(parent))?;
             self.tasks[next]
                 .as_mut()
                 .ok_or(GroupError::Unknown)?
@@ -388,6 +425,15 @@ impl<'a> ManagedProcessGroup<'a> {
         result
     }
 
+    fn verify_helpers(&self) -> Result<()> {
+        if let Some(h) = self.helpers {
+            if helper::verify_files(&self.guest)? != h.files {
+                return Err(GroupError::Conflict);
+            }
+        }
+        Ok(())
+    }
+
     pub fn exec_descendant(&mut self, id: ProcessId) -> Result<()> {
         if self.snapshot.started != Some(true)
             || self.snapshot.cleanup_requested
@@ -396,6 +442,7 @@ impl<'a> ManagedProcessGroup<'a> {
         {
             return Err(GroupError::WrongPhase);
         }
+        self.verify_helpers()?;
         let target = identity(helper::folder(&self.guest).join("tree_leaf"))?;
         if self.tasks[1]
             .as_ref()
@@ -409,7 +456,15 @@ impl<'a> ManagedProcessGroup<'a> {
             self.check_current()?;
             self.slot(id)?;
             exchange(&mut self.lanes[1], b'T', b'T')?;
-            self.tasks[1].as_mut().ok_or(GroupError::Stale)?.executable = target;
+            let child = self.tasks[1].as_mut().ok_or(GroupError::Stale)?;
+            child.executable = target;
+            if let Some(h) = self.helpers {
+                if target != h.files[1] {
+                    return Err(GroupError::Conflict);
+                }
+                child.verify(&self.leaf, self.snapshot.network)?;
+                self.service.exec_tree_child(id, h.apps[1])?;
+            }
             self.observe()?;
             self.check_current()?;
             self.slot(id)?;
@@ -449,11 +504,22 @@ impl<'a> ManagedProcessGroup<'a> {
                         None
                     },
                 )?;
-                if t.registered
-                    && self.service.tree_assignment(t.id)?
-                        != (self.snapshot.binding.group, self.snapshot.instance.route)
-                {
-                    return Err(GroupError::Conflict);
+                if t.registered {
+                    let (app, group, route) = self.service.tree_member(t.id)?;
+                    if group != self.snapshot.binding.group || route != self.snapshot.instance.route
+                    {
+                        return Err(GroupError::Conflict);
+                    }
+                    if let Some(h) = self.helpers.filter(|_| self.entered) {
+                        let file = h
+                            .files
+                            .iter()
+                            .position(|&f| f == t.executable)
+                            .ok_or(GroupError::Conflict)?;
+                        if h.apps[file] != app {
+                            return Err(GroupError::Conflict);
+                        }
+                    }
                 }
                 if index > 0 && !t.registered && !self.snapshot.cleanup_requested {
                     return Err(GroupError::Unknown);
@@ -537,6 +603,15 @@ impl<'a> ManagedProcessGroup<'a> {
         }
     }
 
+    pub fn stop(&mut self) -> Result<GroupSnapshot> {
+        if self.removed {
+            return Ok(self.snapshot.clone());
+        }
+        self.snapshot.cleanup_requested = true;
+        self.stop_all()?;
+        Ok(self.snapshot.clone())
+    }
+
     pub fn shutdown(&mut self) -> Result<GroupSnapshot> {
         if self.removed {
             return Ok(self.snapshot.clone());
@@ -587,7 +662,7 @@ impl<'a> ManagedProcessGroup<'a> {
     }
 }
 
-impl Drop for ManagedProcessGroup<'_> {
+impl Drop for ManagedProcessGroup {
     fn drop(&mut self) {
         // Closing the private channels never requests a network-policy change.
         self.lanes.clear();

@@ -32,6 +32,13 @@ impl Rules {
         }
     }
 
+    pub(crate) fn tree_rules(apps: BTreeMap<App, RouteId>) -> Self {
+        Self {
+            apps,
+            ..Self::engine_only()
+        }
+    }
+
     pub(crate) fn changes(&self, other: &Self) -> BTreeSet<RouteId> {
         let mut changed = BTreeSet::new();
         if self.docker != other.docker {
@@ -209,6 +216,9 @@ struct Lineage {
     app: App,
     origin: Origin,
     has_tree_rule: bool,
+    // Only a verified admission in the guard-only service pins user intent.
+    // Children clone this selection. Mandatory rules are still evaluated.
+    pinned: Option<RouteId>,
     // Only distinct ancestor applications matter for mandatory bindings.
     apps: Vec<App>,
     custom: Option<Arc<Names>>,
@@ -276,6 +286,7 @@ impl Processes {
                 app,
                 origin,
                 has_tree_rule: false,
+                pinned: None,
                 apps: vec![],
                 custom: None,
             },
@@ -291,6 +302,32 @@ impl Processes {
         }
         self.history.entry(id.pid).or_default().live = Some(id);
         self.live.insert(id, lineage);
+        Ok(())
+    }
+
+    pub(crate) fn register_pinned(
+        &mut self,
+        id: ProcessId,
+        app: App,
+        route: RouteId,
+    ) -> Result<(), Error> {
+        self.register(id, app, Origin::Controlled)?;
+        self.live.get_mut(&id).ok_or(Error::UnknownOwner)?.pinned = Some(route);
+        Ok(())
+    }
+
+    /// A verified exec changes the current user selector, never the root
+    /// or the set of mandatory ancestor constraints.
+    pub(crate) fn exec_tree_child(&mut self, id: ProcessId, app: App) -> Result<(), Error> {
+        let tree = self.known(id).ok_or(Error::UnknownOwner)?;
+        if tree.pinned.is_none()
+            || tree.root == id
+            || !matches!(tree.app, App::TreeRoot(_))
+            || !matches!(app, App::TreeRoot(n) if n != 0)
+        {
+            return Err(Error::InvalidProcess);
+        }
+        self.live.get_mut(&id).ok_or(Error::UnknownOwner)?.app = app;
         Ok(())
     }
 
@@ -313,17 +350,17 @@ impl Processes {
         Ok(())
     }
 
-    pub(crate) fn tree_assignment(
+    pub(crate) fn tree_member(
         &self,
         rules: &Rules,
         id: ProcessId,
-    ) -> Result<(Group, RouteId), Error> {
+    ) -> Result<(App, Group, RouteId), Error> {
         let tree = self.known(id).ok_or(Error::UnknownOwner)?;
         let route = binding(rules, tree)
             .ok()
             .flatten()
             .ok_or(Error::UnknownOwner)?;
-        Ok((Group::Tree(tree.root), route))
+        Ok((tree.app, Group::Tree(tree.root), route))
     }
 
     // A barrier may still be needed after the root exits. A child's own
@@ -339,7 +376,11 @@ impl Processes {
             tree.root == root
                 && tree.controlled
                 && self.known(id).is_some()
-                && rules.apps.get(&tree.root_app) == Some(&route)
+                && tree
+                    .pinned
+                    .as_ref()
+                    .or_else(|| rules.apps.get(&tree.root_app))
+                    == Some(&route)
         })
     }
 
@@ -371,9 +412,10 @@ fn binding(profile: &Rules, tree: &Lineage) -> Result<Option<RouteId>, Block> {
         if !matches!(tree.root_app, App::TreeRoot(_)) {
             return Err(Block::UnknownOwner);
         }
-        add(profile
-            .apps
-            .get(&tree.root_app)
+        add(tree
+            .pinned
+            .as_ref()
+            .or_else(|| profile.apps.get(&tree.root_app))
             .ok_or(Block::UnknownOwner)?)?;
     }
     for app in &tree.apps {

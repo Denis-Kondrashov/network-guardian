@@ -1,4 +1,9 @@
 //! Fixture and measurement driver for the existing restricted observation boot.
+#[path = "tree_probe/applications.rs"]
+mod applications;
+#[path = "../src/bin/ng-linux/management.rs"]
+mod management;
+
 use guardian::{
     domain::*,
     runtime::{Clock, Coordinator, Service},
@@ -40,12 +45,18 @@ fn identity(id: ProcessId) -> [u64; 3] {
 }
 
 fn record(s: &GroupSnapshot, reports: &GuardReports) -> Value {
+    snapshot_record(s, reports.latest(s.binding.group))
+}
+
+fn snapshot_record(
+    s: &GroupSnapshot,
+    report: Option<guardian_linux::guard_backend::Report>,
+) -> Value {
     let members = s.members.as_ref().map(|list| {
         list.iter()
             .map(|(id, exe)| json!([identity(*id), exe]))
             .collect::<Vec<_>>()
     });
-    let report = reports.latest(s.binding.group);
     let evidence = report.as_ref().and_then(|r| r.status).map(|g| {
         let e = g.evidence.effects;
         json!({"state": format!("{:?}",g.evidence.state), "debt":g.debt,
@@ -191,7 +202,7 @@ fn exercise(
         "controls":controls}),
     )?;
 
-    let checkpoint = |check: &str, g: &ManagedProcessGroup<'_>| {
+    let checkpoint = |check: &str, g: &ManagedProcessGroup| {
         send(json!({"check":check,"snapshot":record(g.status(),a)}))
     };
     let mut refused = prepare(A, App::Custom(99), 11)?;
@@ -202,7 +213,7 @@ fn exercise(
         return Err(GroupError::Protocol);
     }
     let mut failures = vec![];
-    let mut finish = |name: &str, g: &mut ManagedProcessGroup<'_>| -> Result<()> {
+    let mut finish = |name: &str, g: &mut ManagedProcessGroup| -> Result<()> {
         let before = record(g.status(), a);
         failures.push(json!({"test":name,"before":before,"after":record(&g.shutdown()?,a)}));
         Ok(())
@@ -235,6 +246,21 @@ fn exercise(
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     match args.as_slice() {
+        [_, mode] if mode == "__engine" => {
+            if io::stdin().read(&mut [0])? == 0 {
+                Ok(())
+            } else {
+                Err(GroupError::Protocol)
+            }
+        }
+        [_, mode, id, run] if mode == "applications" => {
+            let guest = DisposableGuest::verify(id, run)?;
+            send(json!({"manager":std::process::id()}))?;
+            applications::run(guest).map_err(|e| {
+                eprintln!("applications: {e:?}");
+                GroupError::Protocol
+            })
+        }
         [_, mode, depth] if mode == "member" => {
             helper::member(depth.parse().map_err(|_| GroupError::Protocol)?, false)
         }

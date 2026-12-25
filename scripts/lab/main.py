@@ -120,12 +120,14 @@ def main(args):
                 print("Временный слой наблюдения")
             else:
                 observe.recover(root, identity, state)
-        if cmd in ("observe-test", "enforcement-test", "revocation-test", "guard-test", "tree-test"):
+        if cmd in ("observe-test", "enforcement-test", "revocation-test", "guard-test", "tree-test", "apps-test"):
             machine.offline(root, identity)
             preflight()
             validate(root, identity, state)
             if cmd != "observe-test":
-                if cmd == "tree-test":
+                if cmd == "apps-test":
+                    import apps_trial as suite
+                elif cmd == "tree-test":
                     import tree_trial as suite
                 elif cmd == "guard-test":
                     import guard_test as suite
@@ -186,7 +188,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(prog="lab", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("create", "start", "status", "stop", "deploy", "test", "snapshot",
-                 "observe-test", "enforcement-test", "revocation-test", "guard-test", "tree-test"):
+                 "observe-test", "enforcement-test", "revocation-test", "guard-test", "tree-test", "apps-test"):
         commands.add_parser(name)
     commands.add_parser("restore").add_argument("--confirm", required=True, choices=["lab-ready"])
     commands.add_parser("ssh").add_argument("remote", nargs=argparse.REMAINDER)

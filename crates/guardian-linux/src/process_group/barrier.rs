@@ -32,7 +32,7 @@ fn activation(mut expected: Instance, actual: Instance, pristine: bool) -> Resul
     }
 }
 
-impl ManagedProcessGroup<'_> {
+impl ManagedProcessGroup {
     pub(super) fn check_reservation(&mut self) -> Result<()> {
         let s = &mut self.snapshot;
         s.instance = activation(

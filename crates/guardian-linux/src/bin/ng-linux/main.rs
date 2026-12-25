@@ -2,6 +2,7 @@ mod app;
 mod config;
 mod demo;
 mod foreground;
+mod management;
 mod output;
 mod supervise;
 
@@ -12,7 +13,7 @@ use std::{
 
 const HELP: &str = "ng-linux — наблюдение за собственными процессами Engine
 Использование: ng-linux demo [--json] | supervise [--json] | --help | --version
-ng-linux run --local-engine [--json]  (status, start, stop, restart, reload, help, quit)
+ng-linux run --local-engine [--json]  (apps, app status ID, groups, group status ID, group tree ID, status, start, stop, restart, reload, help, quit)
 Демо запускает собственные дочерние процессы без сети. Сетевая защита не активируется.";
 
 // No arguments, network, output or descendants. Closing the parent's

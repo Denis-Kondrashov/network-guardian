@@ -67,6 +67,7 @@ pub struct ConfiguredSupervisor {
     store: Store,
     config: Config,
     plan: Arc<Plan>,
+    unconfirmed: Option<(Config, Arc<Plan>)>,
 }
 
 fn failure(e: Error) -> io::Error {
@@ -117,10 +118,19 @@ impl ConfiguredSupervisor {
             store,
             config,
             plan,
+            unconfirmed: None,
             owner: Some(owner),
         };
         app.supervisor.apply(app.plan.clone()).map_err(failure)?;
         Ok(app)
+    }
+
+    pub(crate) fn config(&self) -> &Config {
+        &self.config
+    }
+
+    pub fn unconfirmed_revision(&self) -> Option<u64> {
+        self.unconfirmed.as_ref().map(|(c, _)| c.revision)
     }
 
     pub fn revision(&self) -> u64 {
@@ -141,12 +151,14 @@ impl ConfiguredSupervisor {
 
     pub fn reload_report(&mut self) -> io::Result<ReloadReport> {
         let candidate = self.store.load().map_err(io::Error::other)?;
-        if candidate == self.config {
+        if candidate == self.config && self.unconfirmed.is_none() {
             return Ok(ReloadReport::default());
         }
-        if candidate.revision <= self.config.revision
-            || candidate.next_id < self.config.next_id
-            || candidate.next_app_id < self.config.next_app_id
+        let newest = self.unconfirmed.as_ref().map_or(&self.config, |(c, _)| c);
+        if candidate.revision < newest.revision
+            || (candidate.revision == newest.revision && candidate != *newest)
+            || candidate.next_id < newest.next_id
+            || candidate.next_app_id < newest.next_app_id
         {
             return Err(io::Error::other(
                 "Устаревшая или конфликтующая ревизия профиля",
@@ -154,12 +166,17 @@ impl ConfiguredSupervisor {
         }
         let report = ReloadReport::between(&self.config, &candidate);
         // Publish the revision for history even when all engine policies match.
-        let plan = prepare(&candidate)?;
-        self.supervisor.apply(plan.clone()).map_err(|e| {
-            io::Error::other(format!(
+        let plan = match &self.unconfirmed {
+            Some((pending, plan)) if *pending == candidate => plan.clone(),
+            _ => prepare(&candidate)?,
+        };
+        if let Err(e) = self.supervisor.apply(plan.clone()) {
+            self.unconfirmed = Some((candidate, plan));
+            return Err(io::Error::other(format!(
                 "Применение не подтверждено ({e:?}). Проверьте status"
-            ))
-        })?;
+            )));
+        }
+        self.unconfirmed = None;
         self.plan = plan;
         self.config = candidate;
         Ok(report)
@@ -189,6 +206,20 @@ impl ConfiguredSupervisor {
     }
     pub fn routes(&self) -> io::Result<Vec<RouteStatus>> {
         let mut snapshots = self.supervisor.snapshots().map_err(failure)?;
+        if let Some((candidate, _)) = &self.unconfirmed {
+            // Some slots may already have been removed or added. Expose
+            // actual processes, retaining last acknowledged labels where possible.
+            let mut rows = Vec::new();
+            for r in self.config.routes.iter().chain(&candidate.routes) {
+                if let Some(engine) = snapshots.remove(&r.core_id().map_err(io::Error::other)?) {
+                    rows.push(RouteStatus {
+                        route: r.clone(),
+                        engine,
+                    });
+                }
+            }
+            return Ok(rows);
+        }
         self.config
             .routes
             .iter()
@@ -367,5 +398,48 @@ mod lock_tests {
         drop(duplicate);
         std::fs::remove_dir_all(root).unwrap();
         assert!(next.is_ok());
+    }
+}
+
+#[cfg(test)]
+mod reconcile_tests {
+    use super::*;
+    use guardian_config::Change;
+    use std::fs;
+
+    #[test]
+    fn lost_plan_ack_can_only_be_recovered_with_the_identical_candidate() {
+        let root = std::env::temp_dir().join(format!("ng-lost-ack-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let store = Store::new(root.join("config"), root.join("state"));
+        let (initial, _) = store.init().unwrap();
+        let mut app =
+            ConfiguredSupervisor::local(store.clone(), Path::new("/proc/self/exe")).unwrap();
+        store.change(Change::Add("one")).unwrap();
+        let candidate = store.change(Change::Enable("one", false)).unwrap();
+        let plan = prepare(&candidate).unwrap();
+        // The dispatcher committed the plan but its caller missed the response.
+        app.supervisor.apply(plan.clone()).unwrap();
+        app.unconfirmed = Some((candidate.clone(), plan));
+        assert_eq!(app.revision(), initial.revision);
+        assert_eq!(app.unconfirmed_revision(), Some(candidate.revision));
+        assert_eq!(app.summary().unwrap().routes.len(), 1);
+        let mut conflict = candidate.clone();
+        conflict.routes[0].name = "different".into();
+        for bad in [initial, conflict] {
+            fs::write(store.config_path(), bad.to_toml().unwrap()).unwrap();
+            assert!(app.reload().is_err());
+        }
+        assert_eq!(
+            app.supervisor.apply(prepare(&candidate).unwrap()),
+            Err(Error::StaleVersion)
+        );
+        fs::write(store.config_path(), candidate.to_toml().unwrap()).unwrap();
+        assert!(app.reload().unwrap());
+        assert_eq!(app.revision(), candidate.revision);
+        assert_eq!(app.unconfirmed_revision(), None);
+        assert!(!app.reload().unwrap());
+        app.shutdown().unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 }

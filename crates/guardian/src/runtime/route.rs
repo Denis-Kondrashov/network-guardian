@@ -277,6 +277,28 @@ impl State {
         self.schedule(now);
     }
 
+    // All time-driven transitions in Coordinator::advance and Service::tick.
+    pub(super) fn next_deadline(&self) -> Option<u64> {
+        [
+            self.work.and_then(|w| u64::try_from(w.deadline).ok()),
+            self.pending.map(|p| p.expires),
+            self.dispatch_by,
+            self.valid_until,
+            self.requested.map(|p| p.until),
+            match self.intent {
+                Intent::Temporary { until, .. } => Some(until),
+                _ => None,
+            },
+            match self.recovery {
+                Recovery::Scheduled(timer) => Some(timer.due),
+                _ => None,
+            },
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
     pub(super) fn expire(&mut self, now: u64) {
         if self.work.is_some_and(|w| u128::from(now) >= w.deadline) {
             self.failed(Error::Timeout, now);

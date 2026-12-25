@@ -24,7 +24,8 @@ fn wait(stream: &mut UnixStream) -> Result<u8> {
     Ok(cmd[0])
 }
 
-pub(super) fn bootstrap(guest: &DisposableGuest) -> Result<(Child, Vec<UnixStream>)> {
+pub(crate) fn verify_files(guest: &DisposableGuest) -> Result<[KernelId; 2]> {
+    membership::scope(guest)?;
     let path = folder(guest);
     let parent = fs::symlink_metadata(&path)?;
     if !parent.is_dir() || parent.uid() != 0 || parent.mode() & 0o022 != 0 {
@@ -36,6 +37,15 @@ pub(super) fn bootstrap(guest: &DisposableGuest) -> Result<(Child, Vec<UnixStrea
             return Err(GroupError::Scope);
         }
     }
+    Ok([
+        identity(path.join("tree_probe"))?,
+        identity(path.join("tree_leaf"))?,
+    ])
+}
+
+pub(super) fn bootstrap(guest: &DisposableGuest) -> Result<(Child, Vec<UnixStream>)> {
+    verify_files(guest)?;
+    let path = folder(guest);
     let mut streams = Vec::with_capacity(LANES);
     let mut pipe = || -> Result<Stdio> {
         let (local, remote) = UnixStream::pair()?;
@@ -54,7 +64,7 @@ pub(super) fn bootstrap(guest: &DisposableGuest) -> Result<(Child, Vec<UnixStrea
     Ok((cmd.spawn()?, streams))
 }
 
-pub(super) fn folder(guest: &DisposableGuest) -> std::path::PathBuf {
+pub(crate) fn folder(guest: &DisposableGuest) -> std::path::PathBuf {
     format!("/run/ngtree-{}", guest.run).into()
 }
 
@@ -75,11 +85,12 @@ pub fn gate(guest: DisposableGuest) -> Result<()> {
         .open(leaf)?
         .write_all(b"0")?;
     stream.write_all(b"J")?;
-    match wait(&mut stream)? {
+    let (program, args): (_, &[&str]) = match wait(&mut stream)? {
         b'X' => return Ok(()),
-        b'E' => (),
+        b'E' => ("tree_probe", &["member", "0"]),
+        b'L' => ("tree_leaf", &["root"]),
         _ => return Err(GroupError::Cancelled),
-    }
+    };
     let mut numbers = [0; 8];
     stream.read_exact(&mut numbers)?;
     let [a, b, c, d, e, f, g, h] = numbers;
@@ -104,8 +115,8 @@ pub fn gate(guest: DisposableGuest) -> Result<()> {
             "--bounding-set=-all",
             "--no-new-privs",
         ])
-        .arg(folder(&guest).join("tree_probe"))
-        .args(["member", "0"])
+        .arg(folder(&guest).join(program))
+        .args(args)
         .exec();
     Err(error.into())
 }
@@ -146,12 +157,15 @@ pub fn member(depth: usize, after_exec: bool) -> Result<()> {
     {
         return Err(GroupError::Scope);
     }
-    stream.write_all(if after_exec { b"T" } else { b"R" })?;
+    stream.write_all(if after_exec && depth != 0 { b"T" } else { b"R" })?;
     let mut started = false;
     let mut child = None;
     loop {
         match wait(&mut stream)? {
             b'P' => {
+                // Only acknowledged workload members span the four idle
+                // windows. The privileged gate retains its short timeout.
+                stream.set_read_timeout(Some(Duration::from_secs(120)))?;
                 started = true;
                 stream.write_all(b"P")?;
             }

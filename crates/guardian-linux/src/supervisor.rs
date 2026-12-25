@@ -163,6 +163,10 @@ impl Dispatcher {
                 Ok(Message::Apply(plan, reply)) => {
                     let result = if shutdown.is_some() {
                         Err(Error::Cancelled)
+                    } else if active.as_ref().is_some_and(|p| Arc::ptr_eq(p, &plan)) {
+                        // The caller lost the ACK. Only this exact plan object
+                        // may rejoin a completed transition without replaying it.
+                        Ok(())
                     } else if active.as_ref().is_some_and(|p| plan.revision <= p.revision) {
                         Err(Error::StaleVersion)
                     } else {

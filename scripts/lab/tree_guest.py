@@ -93,6 +93,26 @@ def interrupt_gate(g, unit, manager, exe):
         os.close(fd)
 
 
+def usage(pid):
+    base = Path("/proc", str(pid))
+    fields = (base/"stat").read_text().rsplit(")", 1)[1].split()
+    switches = sum(int(line.split()[1]) for task in (base/"task").iterdir()
+                   for line in (task/"status").read_text().splitlines() if "ctxt_switches:" in line)
+    return dict(pid=pid, birth=int(fields[19]), cpu=int(fields[11])+int(fields[12]),
+                rss=sample(pid)["rss"], switches=switches)
+
+
+def idle(proc, manager, row):
+    pids = [manager, *row["engines"], *(g["group"][0] for g in row["groups"])]
+    before = [usage(p) for p in pids]
+    begin = time.monotonic_ns()
+    time.sleep(20)
+    elapsed = time.monotonic_ns() - begin
+    after = [usage(p) for p in pids]
+    advance(proc)
+    return dict(before=before, after=after, ns=elapsed, wakeups=receive(proc)["wakeups"])
+
+
 def exercise():
     verified_guest()
     folder = Path("/run", "ngtree-"+RUN)
@@ -115,8 +135,8 @@ def exercise():
             files[binary] = devino(exe)
         verified_guest()
         proc = sp.Popen(["systemd-run", "--quiet", "--pipe", "--wait", "--collect",
-                         "--property=Delegate=yes", "--property=RuntimeMaxSec=80s",
-                         "--unit="+name, folder/"tree_probe", "trial", IDENTITY, RUN],
+                         "--property=Delegate=yes", "--property=RuntimeMaxSec=" + ("130s" if APPS else "80s"),
+                         "--unit="+name, folder/"tree_probe", "applications" if APPS else "trial", IDENTITY, RUN],
                         stdin=sp.PIPE, stdout=sp.PIPE, text=True)
         stack.callback(stop_child, proc)
         stack.callback(proc.stdin.close)
@@ -126,7 +146,7 @@ def exercise():
                 and sample(manager)["cgroup"] == "0::/system.slice/"+name
                 and sample(manager)["exe"] == files["tree_probe"], "delegation missing")
         advance(proc)
-        for n, case in enumerate("ABCDEFGHIJ"):
+        for n, case in enumerate(range(10) if APPS else "ABCDEFGHIJ"):
             checks = []
             for key in {"H": ["empty"], "J": ["unbound", "cancelled", "early", "stale"]}.get(case, []):
                 point = receive(proc)
@@ -139,13 +159,21 @@ def exercise():
             row = receive(proc)
             row["checks"] = checks
             require(row["case"] == case, "unexpected fixture step")
-            groups = ([row["main"]] if "main" in row else []) + row.get("controls", [])
+            groups = row["groups"] if APPS else ([row["main"]] if "main" in row else []) + row.get("controls", [])
+            if APPS:
+                pids.update(row["engines"])
+                for pid in row["engines"]:
+                    engine = sample(pid)
+                    require(engine["exe"] == files["tree_probe"] and engine["parent"] == manager
+                            and engine["cgroup"] == "0::/system.slice/"+name, "foreign engine")
             groups.extend(f["after"] for f in row.get("failures", []))
             row["os"] = [inspect_group(g, unit) for g in groups]
             for g in groups:
                 pids.add(g["group"][0])
                 pids.update(m[0][0] for m in g["members"])
             row["manager"] = sample(manager)
+            if APPS and n < 4:
+                row["idle"] = idle(proc, manager, row)
             records.append(row)
             print("blocked", n, flush=True)
             require(input() == "continue", "lost observer")
