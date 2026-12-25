@@ -16,7 +16,10 @@ use guardian::{
 };
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -73,16 +76,31 @@ pub struct Report {
 }
 
 #[derive(Clone, Default)]
-pub struct GuardReports(Arc<Mutex<BTreeMap<Group, Report>>>);
+pub struct GuardReports {
+    latest: Arc<Mutex<BTreeMap<Group, Report>>>,
+    route: Option<RouteId>,
+    // Admission is bounded even when a request fails before inventory registration.
+    remaining: Arc<AtomicUsize>,
+}
 impl GuardReports {
+    pub(crate) fn admit_tree(&self, route: RouteId) -> bool {
+        self.route == Some(route)
+            && self
+                .remaining
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                .is_ok()
+    }
+
     pub fn latest(&self, group: Group) -> Option<Report> {
-        self.0.lock().ok()?.get(&group).cloned()
+        self.latest.lock().ok()?.get(&group).cloned()
     }
 }
 
 trait Driver: Send {
     fn perform(&mut self, work: Work, ctx: &Context<'_>, observed: &mut Readback) -> Result<()>;
 }
+
+const DEFAULT_LIMIT: usize = 256;
 
 pub struct LinuxGuard {
     route: RouteId,
@@ -110,14 +128,19 @@ impl LinuxGuard {
             route,
             driver,
             resources: ResourceInventory::default(),
-            reports: GuardReports::default(),
+            reports: GuardReports {
+                route: Some(route),
+                remaining: Arc::new(AtomicUsize::new(DEFAULT_LIMIT)),
+                ..GuardReports::default()
+            },
             pending: None,
-            limit: 256,
+            limit: DEFAULT_LIMIT,
         }
     }
     /// A budget per route and session. Includes unresolved cleanup debt.
     pub fn with_group_limit(mut self, limit: usize) -> Self {
         self.limit = limit;
+        self.reports.remaining.store(limit, Ordering::Relaxed);
         self
     }
     pub fn reports(&self) -> GuardReports {
@@ -195,7 +218,7 @@ impl LinuxGuard {
         }
         report.debt = self.resources.get(report.id).is_none_or(|r| r.debt);
         self.reports
-            .0
+            .latest
             .lock()
             .map_err(|_| Failure::Unverified)?
             .insert(binding.group, report);

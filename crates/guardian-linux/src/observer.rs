@@ -36,6 +36,11 @@ pub struct ProcessSample {
 // Field 2 (comm) can contain whitespace, ')' and non-UTF8 bytes.
 // Parse only the numeric PID, parent PID and start time (fields 1, 4, 22).
 fn birth(stat: &[u8], pid: u32, parent: u32) -> Option<u64> {
+    let (ppid, ticks) = task_birth(stat, pid)?;
+    (ppid == parent).then_some(ticks)
+}
+
+pub(crate) fn task_birth(stat: &[u8], pid: u32) -> Option<(u32, u64)> {
     let open = stat.iter().position(|b| *b == b'(')?;
     let close = stat.iter().rposition(|b| *b == b')')?;
     if close <= open
@@ -51,12 +56,11 @@ fn birth(stat: &[u8], pid: u32, parent: u32) -> Option<u64> {
     let mut fields = std::str::from_utf8(&stat[close + 1..])
         .ok()?
         .split_ascii_whitespace();
-    if !matches!(fields.next()?, "R" | "S" | "D" | "I")
-        || fields.next()?.parse::<u32>().ok()? != parent
-    {
+    if !matches!(fields.next()?, "R" | "S" | "D" | "I") {
         return None;
     }
-    fields.nth(17)?.parse().ok()
+    let parent = fields.next()?.parse().ok()?;
+    Some((parent, fields.nth(17)?.parse().ok()?))
 }
 
 fn classify(

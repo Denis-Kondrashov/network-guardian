@@ -266,3 +266,15 @@ fn a_missing_policy_is_not_a_negative_packet_observation() {
     assert!(report.debt);
     assert_eq!(report.status.unwrap().evidence.effects, Default::default());
 }
+
+#[test]
+fn tree_reservations_share_a_finite_session_budget_across_handles() {
+    let adapter = LinuxGuard::with_driver(A, Box::new(Readings(vec![]))).with_group_limit(2);
+    let first = adapter.reports();
+    let second = first.clone();
+    assert!(!first.admit_tree(B));
+    assert!(first.admit_tree(A));
+    assert!(second.admit_tree(A));
+    assert!(!first.admit_tree(A));
+    assert!(!GuardReports::default().admit_tree(A));
+}

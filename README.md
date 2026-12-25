@@ -8,6 +8,7 @@
 
 Проверенная база — `main`. Начните с [передачи проекта](HANDOVER.md#agent) и [статуса](docs/STATUS.md). В локальной ветке `feature/linux-app-enforcement` проверен [запрет новых IP-сокетов при запуске двух лабораторных ELF](docs/AUDIT-STAGE-2.1B.md). [Запуск](docs/LAB.md#enforcement). [Независимая приёмка](docs/AUDIT-STAGE-2.1B-REVIEW.md) выполнена в локальной ветке `review/linux-app-enforcement`. [2.1C](docs/AUDIT-STAGE-2.1C.md) показал сохранение доступа у другого держателя сокета. [Failover](docs/FAILOVER-DESIGN.md) остаётся проектом.
 
+- [Управляемое дерево процессов](docs/LINUX-PROCESS-GROUPS.md) испытано на собственных помощниках в изолированном госте. Проверены exec и сохранение назначения после выхода корня. [Повтор испытания](docs/LAB.md#tree-test).
 - [Контракты Guard](docs/GUARD-CONTRACTS.md) и [реестр guardian-linux](docs/LINUX-RESOURCE-INVENTORY.md) проверяют переданные наблюдения. [Linux Guard Backend](docs/LINUX-GUARD-BACKEND.md) испытан только в одноразовой Ubuntu KVM. В обычном режиме управление сетью отключено.
 - [Воспроизведение на втором компьютере](docs/AUDIT-PORTABILITY-2.1A.1.md) и [поиск локального окружения](docs/LAB.md#local-env)
 

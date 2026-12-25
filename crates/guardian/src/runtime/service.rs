@@ -247,6 +247,22 @@ impl Service {
     pub fn register(&self, id: ProcessId, app: App, origin: Origin) -> Result<(), Error> {
         self.shared.lock()?.register(id, app, origin)
     }
+    /// Register only a currently assigned root. A waiting, unbound gate
+    /// must never become a known unbound process eligible for Direct.
+    pub fn register_tree_root(&self, id: ProcessId, app: App, route: RouteId) -> Result<(), Error> {
+        let mut c = self.shared.lock()?;
+        if !c.rules.assigned(app, route) {
+            return Err(Error::UnknownOwner);
+        }
+        c.register(id, app, Origin::Controlled)
+    }
+
+    /// Current policy and lineage only, independent of transport availability.
+    pub fn tree_assignment(&self, id: ProcessId) -> Result<(Group, RouteId), Error> {
+        let c = self.shared.lock()?;
+        c.processes.tree_assignment(&c.rules, id)
+    }
+
     pub fn exit(&self, id: ProcessId) -> Result<(), Error> {
         self.shared.lock()?.exit(id)
     }

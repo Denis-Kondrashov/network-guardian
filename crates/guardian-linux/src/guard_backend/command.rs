@@ -13,8 +13,8 @@ use std::{
 /// Bound to a particular restricted NoCloud boot, not just a VM hostname.
 #[derive(Clone)]
 pub struct DisposableGuest {
-    pub(super) id: String,
-    pub(super) run: String,
+    pub(crate) id: String,
+    pub(crate) run: String,
     pub(super) boot: String,
 }
 
@@ -35,7 +35,7 @@ impl DisposableGuest {
         guest.check()?;
         Ok(guest)
     }
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         if read("/etc/ng-lab-id")? != self.id
             || read("/proc/sys/kernel/hostname")? != "ng-lab"
             || read("/var/lib/cloud/data/instance-id")? != format!("obs-{}", self.run)

@@ -19,6 +19,10 @@ pub(crate) struct Rules {
 }
 
 impl Rules {
+    pub(crate) fn assigned(&self, app: App, route: RouteId) -> bool {
+        self.apps.get(&app) == Some(&route)
+    }
+
     // Private EngineRuntime never resolves flows or installs routing rules.
     pub(crate) fn engine_only() -> Self {
         Self {
@@ -303,6 +307,19 @@ impl Processes {
         h.live = None;
         self.live.remove(&id);
         Ok(())
+    }
+
+    pub(crate) fn tree_assignment(
+        &self,
+        rules: &Rules,
+        id: ProcessId,
+    ) -> Result<(Group, RouteId), Error> {
+        let tree = self.known(id).ok_or(Error::UnknownOwner)?;
+        let route = binding(rules, tree)
+            .ok()
+            .flatten()
+            .ok_or(Error::UnknownOwner)?;
+        Ok((Group::Tree(tree.root), route))
     }
 
     // A barrier may still be needed after the root exits. A child's own

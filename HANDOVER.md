@@ -1,6 +1,6 @@
 # Network Guardian · передача проекта и продолжение разработки
 
-**24 декабря 2026 · 2.2A.7**. В `feature/linux-guard` опубликован `08c6f143ea10f0329fd3ecb787d4fab2cbb2c1ce`. От него локально создана `feature/linux-guard-backend`. [LinuxGuard](docs/LINUX-GUARD-BACKEND.md) проверен в одноразовой VM на IPv4/IPv6 TCP и UDP. В [проверках](docs/TESTS.md#guard-backend) прошли 258 Rust и 156 Python. Наблюдение политики не погашает долг по старым соединениям. В рабочей Ubuntu системное исполнение не включалось. Следующий небольшой опыт — [контролируемое дерево](docs/NEXT-STEPS.md) собственных процессов.
+**25 декабря 2026 · 2.2B.1**. Ветка feature/linux-guard-backend опубликована на f4b95dd3211970e1758ccfb0557ae7318a754f70. Дочерняя feature/linux-process-groups остаётся локальной. [ManagedProcessGroup](docs/LINUX-PROCESS-GROUPS.md) проверен в одноразовом госте на собственных процессах. При выходе корня два потомка сохранили назначение, два контроля остались независимыми. [Проверки](docs/TESTS.md#process-groups) дали 277 Rust и 168 Python. Повтор PID проверен в модели, долг Guard сохраняется. Стенд выключен. Следующая отдельная задача — [2.2B.2](docs/NEXT-STEPS.md).
 
 **24 декабря 2026 · 2.2A.6**. В `feature/linux-guard` опубликованы изменения по `3da76fe` включительно. Локально реализован [запуск из профиля](docs/CONFIGURED-SUPERVISOR.md) с явным `run --local-engine`, командами stdin, reload и историей. [240 тестов](docs/TESTS.md#configured-supervisor) прошли в трёх режимах. На другой машине создайте отдельный временный профиль по примеру из документа. PID и разрешения из истории не восстанавливаются. Сетевой готовности и защиты нет.
 
@@ -354,7 +354,7 @@ Flow → Coordinator::decide → policy::resolve + State::access → policy::dec
 <a id="git"></a>
 ## 8. Git на момент передачи
 
-На этапе 2.2A.7 проверены origin и чистое дерево. Единственный опубликованный коммит этой сессии — 2.2A.6 в `feature/linux-guard`. Ветка `feature/linux-guard-backend` локальная, без upstream. Сохраните её отдельно при переносе. Ветка main осталась на `1cd3f49`.
+2.2A.7 опубликован обычным push в feature/linux-guard-backend с upstream. Проверенный SHA GitHub — f4b95dd3211970e1758ccfb0557ae7318a754f70. От него создана feature/linux-process-groups для 2.2B.1 без upstream. Сохраните локальную ветку отдельно при переносе. Ветка main осталась на 1cd3f49. Публикация новых результатов и merge не выполнялись.
 
 **История приёмки.** От `d071b1a` идут `feature/linux-lab` (`b00025e`), `feature/lab-observation` (`9c0de74`), исправления `dc7c9d2` и передача `3d6a034`. На последней ревизии пройден [второй стенд](docs/AUDIT-PORTABILITY-2.1A.1.md). Итоговая документация завершает линию `review/lab-acceptance` для включения в `main` через fast-forward.
 
@@ -604,7 +604,7 @@ cargo run --release --locked --offline --example shapes -- unique 2000
 
 Готовое первое сообщение для продолжения без сетевых действий.
 
-> Проверь ветку feature/linux-guard-backend и историю от 08c6f14. На 2.2A.7 LinuxGuard работает только на одноразовом стенде. Сверь LINUX-GUARD-BACKEND и границы доказательств. Прочитай AGENTS.md, HANDOVER.md, STATUS, GUARD-CONTRACTS, LINUX-RESOURCE-INVENTORY, LINUX-RESOURCE-OBSERVER, LINUX-ENGINE-SUPERVISOR, CONFIGURATION, CONFIGURED-SUPERVISOR, THIRD_PARTY, TESTS и NEXT-STEPS. Сохраняй ограничения 2.1C и независимость маршрутов. Следуй актуальному заданию владельца.
+> Проверь feature/linux-process-groups и историю от f4b95dd. Изучи AGENTS.md, HANDOVER.md, STATUS, LINUX-PROCESS-GROUPS, LINUX-GUARD-BACKEND, GUARD-CONTRACTS, LINUX-RESOURCE-INVENTORY, LINUX-RESOURCE-OBSERVER, LINUX-ENGINE-SUPERVISOR, CONFIGURATION, CONFIGURED-SUPERVISOR, THIRD_PARTY, TESTS и NEXT-STEPS. Для 2.2B.1 системная проверка ограничена одноразовым гостем и двумя ELF проекта. Сохраняй ограничения 2.1C и независимость маршрутов. Следуй актуальному заданию владельца.
 
 <a id="index"></a>
 ## 12. Индекс документации и материалов переноса
@@ -621,6 +621,7 @@ cargo run --release --locked --offline --example shapes -- unique 2000
 | [FIRST-RUN.ru.md](FIRST-RUN.ru.md) | История первоначального архива, установка и создание с нуля. Для нового клона использовать § 9. | Git |
 | [START-CODEX.ru.md](START-CODEX.ru.md) | Исходное ТЗ, критерии, ограничения и этапы 1–7. Требования к продукту сохраняются. Команды первичной инициализации уже выполнены. | Git |
 | [docs/LINUX-GUARD-BACKEND.md](docs/LINUX-GUARD-BACKEND.md) | Реализация Guard, результаты 2.2A.7 и повторная проверка. | Git |
+| [docs/LINUX-PROCESS-GROUPS.md](docs/LINUX-PROCESS-GROUPS.md) | Жизненный цикл дерева, границы проверки и повтор 2.2B.1. | Git |
 | [docs/STATUS.md](docs/STATUS.md) | Текущий статус проекта и границы проверок. | Git |
 | [docs/LINUX-ENGINE-SUPERVISOR.md](docs/LINUX-ENGINE-SUPERVISOR.md) | События и автоматическое восстановление собственных процессов. | Git |
 | [docs/LINUX-RESOURCE-INVENTORY.md](docs/LINUX-RESOURCE-INVENTORY.md) и [crates/guardian-linux](crates/guardian-linux/) | Реестр 2.2A.2, владение, сверка и границы доказательств. | Git |
