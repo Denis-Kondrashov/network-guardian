@@ -377,6 +377,54 @@ impl ManagedProcessGroup {
             .ok_or(GroupError::Stale)
     }
 
+    pub(crate) fn inspect_path(&mut self) -> Result<()> {
+        if self.snapshot.started != Some(true) || self.snapshot.cleanup_requested {
+            return Err(GroupError::WrongPhase);
+        }
+        self.confirm(Operation::Inspect)?;
+        self.observe()?;
+        if !matches!(
+            self.snapshot.phase,
+            GroupPhase::Running | GroupPhase::Descendants
+        ) {
+            return Err(GroupError::WrongPhase);
+        }
+        self.check_current()
+    }
+
+    fn message<const N: usize>(&mut self, member: ProcessId, cmd: u8) -> Result<[u8; N]> {
+        self.scan()?;
+        self.check_current()?;
+        if self.snapshot.started != Some(true) || self.snapshot.cleanup_requested {
+            return Err(GroupError::WrongPhase);
+        }
+        let slot = self.slot(member)?;
+        let lane = &mut self.lanes[slot];
+        let mut bytes = [0; N];
+        if let Err(e) = lane
+            .write_all(&[cmd])
+            .and_then(|_| lane.read_exact(&mut bytes))
+        {
+            self.snapshot.cleanup_requested = true;
+            self.unknown();
+            return Err(e.into());
+        }
+        Ok(bytes)
+    }
+
+    pub(crate) fn payload(&mut self, member: ProcessId) -> Result<[u8; 12]> {
+        let frame: [u8; 12] = self.message(member, b'M')?;
+        if frame[..4] != member.pid.to_be_bytes() || frame[4..] == [0; 8] {
+            return Err(GroupError::Protocol);
+        }
+        Ok(frame)
+    }
+
+    pub(crate) fn direct_probe(&mut self, member: ProcessId) -> Result<i32> {
+        self.inspect_path()?;
+        Ok(i32::from_be_bytes(self.message(member, b'D')?))
+    }
+
     pub fn spawn_descendant(&mut self, parent: ProcessId) -> Result<ProcessId> {
         if self.snapshot.started != Some(true) || self.snapshot.cleanup_requested {
             return Err(GroupError::WrongPhase);

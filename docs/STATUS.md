@@ -1,5 +1,13 @@
 # Состояние Network Guardian
 
+**25 декабря 2026 · 2.2C · [Управляемый локальный путь](GUARDED-LOCAL-PATH.md)**
+
+Локальная `feature/linux-guarded-path` от 9072fe9. В ApplicationManager добавлены подготовка TCP-канала группы, сверка, разрешение, приём квитанции, обработка потери и адресный отзыв. Отдельные сеансы Guard и Engine, общая для GuardPolicy и Flow опись LinuxGuard. В снимках, тексте и JSON Lines видны регистрация, фаза пути, доставка и долг.
+
+[Проверки](TESTS.md#guarded-local-path) дали 316 Rust в трёх режимах и 182 Python. В одноразовой KVM подтверждены 7 локальных доставок через посредника и 4 отказа прямых UDP-отправок. Потомок A сохранил назначение после выхода корня. TCP B пережил потерю получателя A, ручное восстановление и адресную уборку A. VM выключена, хеши образов и состояния совпали.
+
+После снятия имён у обеих групп Guard Partial с долгом. Все четыре поля RevocationResult остаются None. Открыты [старые ресурсы, потеря управления и DNS](BACKLOG.md#guarded-local-path). Реальные приложения, VPN, Xray и Failover не испытаны. [Дальнейшая работа](NEXT-STEPS.md) отдельно.
+
 **25 декабря 2026 · 2.2B.3 · [Управление приложениями](APPLICATION-MANAGEMENT.md)**
 
 На старте HEAD, upstream и GitHub для feature/linux-process-groups совпали на 210ff60968732d5a33442d59e69f4ca016a55ec7. Результат этапа сохранён локально. ApplicationManager использует профиль Store и существующие Policy, Supervisor, Service, ManagedProcessGroup и LinuxGuard. В foreground добавлены просмотр назначений, групп и деревьев, JSON Lines и диагностика reload.

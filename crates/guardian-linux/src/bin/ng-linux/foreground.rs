@@ -139,9 +139,9 @@ impl<W: Write> Output<'_, W> {
         Ok(())
     }
 
-    fn events(&mut self, app: &ApplicationManager) -> io::Result<()> {
+    fn events(&mut self, app: &mut ApplicationManager) -> io::Result<()> {
         for _ in 0..EVENT_CAPACITY {
-            let Some((id, e)) = app.engines().next_event(Duration::ZERO)? else {
+            let Some((id, e)) = app.next_engine_event(Duration::ZERO)? else {
                 break;
             };
             let kind = format!("{:?}", e.kind);
@@ -275,7 +275,7 @@ pub fn run(exe: &Path, out: &mut impl Write, json: bool) -> io::Result<()> {
                 warning.as_deref().unwrap_or("Запись истории возобновлена"),
             )?;
         }
-        ui.events(&app)?;
+        ui.events(&mut app)?;
         match rx.recv_timeout(Duration::from_millis(40)) {
             Ok(line) => {
                 if !ui.command(&mut app, &line)? {
@@ -291,7 +291,7 @@ pub fn run(exe: &Path, out: &mut impl Write, json: bool) -> io::Result<()> {
         .map_err(|_| io::Error::other("Ошибка потока ввода"))??;
     app.shutdown()?;
     let end = app.summary()?.engines;
-    ui.events(&app)?;
+    ui.events(&mut app)?;
     if json {
         ui.send(
             "Shutdown",

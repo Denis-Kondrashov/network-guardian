@@ -134,9 +134,12 @@ def exercise():
             exe.chmod(0o555)
             files[binary] = devino(exe)
         verified_guest()
+        captures = []
+        observers = [start_receiver(stack, folder, pids)] if PATHS else []
+        mode = "paths" if PATHS else "applications" if APPS else "trial"
         proc = sp.Popen(["systemd-run", "--quiet", "--pipe", "--wait", "--collect",
                          "--property=Delegate=yes", "--property=RuntimeMaxSec=" + ("130s" if APPS else "80s"),
-                         "--unit="+name, folder/"tree_probe", "applications" if APPS else "trial", IDENTITY, RUN],
+                         "--unit="+name, folder/"tree_probe", mode, IDENTITY, RUN],
                         stdin=sp.PIPE, stdout=sp.PIPE, text=True)
         stack.callback(stop_child, proc)
         stack.callback(proc.stdin.close)
@@ -160,6 +163,8 @@ def exercise():
             row["checks"] = checks
             require(row["case"] == case, "unexpected fixture step")
             groups = row["groups"] if APPS else ([row["main"]] if "main" in row else []) + row.get("controls", [])
+            if PATHS:
+                row["engine_ticks"] = [sample(pid)["ticks"] for pid in row["engines"]]
             if APPS:
                 pids.update(row["engines"])
                 for pid in row["engines"]:
@@ -172,7 +177,9 @@ def exercise():
                 pids.add(g["group"][0])
                 pids.update(m[0][0] for m in g["members"])
             row["manager"] = sample(manager)
-            if APPS and n < 4:
+            if PATHS:
+                path_checkpoint(stack, observers, pids, n, row, captures)
+            if APPS and (n == 2 if PATHS else n < 4):
                 row["idle"] = idle(proc, manager, row)
             records.append(row)
             print("blocked", n, flush=True)
@@ -189,7 +196,7 @@ def exercise():
                    owners=len(list(Path("/run").glob("ngg-"+RUN+"-*.owner"))),
                    names=len(list(Path("/run/netns").glob("ngg-"+RUN+"-*"))))
     return dict(run=RUN, kernel=call("uname", "-r"), hz=os.sysconf("SC_CLK_TCK"), sha=SHA,
-                files=files, records=records, remains=remains, delegated=True, manager=manager)
+                files=files, records=records, remains=remains, captures=captures, delegated=True, manager=manager)
 
 
 print(json.dumps(exercise()))

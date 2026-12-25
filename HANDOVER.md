@@ -1,10 +1,16 @@
 # Network Guardian · передача проекта и продолжение разработки
 
+**25 декабря 2026 · 2.2C**. Ветка `feature/linux-guarded-path` от `9072fe94bf170e851eb5d4bf15f6f2c60a2ebede`. Изменения локальны. При переносе сохраните эту ветку. Родительская `feature/linux-process-groups` и main не менялись.
+
+[GuardedLocalPath](docs/GUARDED-LOCAL-PATH.md) связывает конкретную группу с одним TCP-каналом контроллера внутри гостя. Его данные приходят от проверенного участника через фиксированный IPC. Прямой IP остаётся под DROP. Guard, Engine, право на локальный обмен и доставка имеют отдельные свидетельства. Новый запрос требует свежего Inspect. В обычном `--local-engine` управление сетью выключено.
+
+[Проверки](docs/TESTS.md#guarded-local-path) прошли. В одноразовой VM две группы доставили 3 и 4 сообщения. При потере, восстановлении и отзыве A соединение B осталось прежним. После уборки сохраняются долги двух Guard и трёх Flow. VM выключена. [Следующие вопросы](docs/NEXT-STEPS.md) требуют отдельной задачи. Xray и внешняя сеть не подключались.
+
 **25 декабря 2026 · 2.2B.3**. Перед началом работы GitHub подтвердил feature/linux-process-groups на 210ff60968732d5a33442d59e69f4ca016a55ec7. Результаты 2.2B.3 локальны в той же ветке. При переносе сохраните локальную историю.
 
 [ApplicationManager](docs/APPLICATION-MANAGEMENT.md) связывает сохранённый профиль и проверенные процессы. Для управления нужен LaunchId текущего сеанса. Настройка, наблюдение дерева, Engine, Guard и готовность сети независимы. В локальном ng-linux пользовательские пути не исполняются. В KVM проверены два доверенных ELF, одновременные запуски, exec, выход корня, смена правил, адресная уборка и сохранение долга. Сервис Live ждёт события или ближайшего срока. [Тесты](docs/TESTS.md#application-management) прошли, VM выключена.
 
-Далее [2.2C](docs/NEXT-STEPS.md). Предстоит проверить разрешённый локальный путь под системным ограничением Direct. Сохранить границы одноразовой VM, прежние проверки владельца и независимость соседей.
+Проверка локального пути для этих групп выполнена в [2.2C](docs/GUARDED-LOCAL-PATH.md).
 
 **25 декабря 2026 · 2.2B.2**. Продолжение в локальной feature/linux-process-groups от 58d68d479544d1312500e80e37a9804eaf3b2f43. При проверке GitHub перед работой ветки там не было. Для переноса сохраните локальную историю. Перед любыми действиями сверяйте текущие ссылки. Результаты 2.2B.2 оставлены локально.
 
@@ -364,6 +370,8 @@ Flow → Coordinator::decide → policy::resolve + State::access → policy::dec
 <a id="git"></a>
 ## 8. Git на момент передачи
 
+На 2.2C рабочая ветка `feature/linux-guarded-path` без upstream. База — локальный и отслеживаемый origin/feature/linux-process-groups на 9072fe9. Сеть для проверки Git не использовалась. Фактический HEAD проверяйте в клоне.
+
 2.2A.7 опубликован обычным push в feature/linux-guard-backend с upstream. Проверенный SHA GitHub — f4b95dd3211970e1758ccfb0557ae7318a754f70. От него создана feature/linux-process-groups для 2.2B.1 без upstream. Сохраните локальную ветку отдельно при переносе. Ветка main осталась на 1cd3f49. Публикация новых результатов и merge не выполнялись.
 
 **История приёмки.** От `d071b1a` идут `feature/linux-lab` (`b00025e`), `feature/lab-observation` (`9c0de74`), исправления `dc7c9d2` и передача `3d6a034`. На последней ревизии пройден [второй стенд](docs/AUDIT-PORTABILITY-2.1A.1.md). Итоговая документация завершает линию `review/lab-acceptance` для включения в `main` через fast-forward.
@@ -614,7 +622,7 @@ cargo run --release --locked --offline --example shapes -- unique 2000
 
 Готовое первое сообщение для продолжения без сетевых действий.
 
-> Проверь feature/linux-process-groups, фактический HEAD и upstream. Прочитай [управление приложениями](docs/APPLICATION-MANAGEMENT.md). Изучи AGENTS.md, HANDOVER.md, STATUS, LINUX-PROCESS-GROUPS, LINUX-GUARD-BACKEND, GUARD-CONTRACTS, LINUX-RESOURCE-INVENTORY, LINUX-RESOURCE-OBSERVER, LINUX-ENGINE-SUPERVISOR, CONFIGURATION, CONFIGURED-SUPERVISOR, THIRD_PARTY, TESTS и NEXT-STEPS. Для 2.2B.3 системная проверка ограничена одноразовым гостем и двумя ELF проекта. Сохраняй ограничения 2.1C и независимость маршрутов. Следуй актуальному заданию владельца.
+> Проверь feature/linux-guarded-path, фактический HEAD и upstream. Прочитай [локальный путь](docs/GUARDED-LOCAL-PATH.md) и [управление приложениями](docs/APPLICATION-MANAGEMENT.md). Изучи AGENTS.md, HANDOVER.md, STATUS, LINUX-PROCESS-GROUPS, LINUX-GUARD-BACKEND, GUARD-CONTRACTS, LINUX-RESOURCE-INVENTORY, LINUX-RESOURCE-OBSERVER, LINUX-ENGINE-SUPERVISOR, CONFIGURATION, CONFIGURED-SUPERVISOR, THIRD_PARTY, TESTS и NEXT-STEPS. Для 2.2C системная проверка ограничена одноразовым гостем и двумя ELF проекта. Сохраняй ограничения 2.1C и независимость маршрутов. Следуй актуальному заданию владельца.
 
 <a id="index"></a>
 ## 12. Индекс документации и материалов переноса

@@ -177,7 +177,10 @@ fn old_generation_and_expired_work_cannot_replace_the_owner() {
         adapter.reserve(other, 0),
         Err(Failure::Registry(RegistryError::OwnerConflict))
     );
-    assert_eq!(adapter.resources.get(id).unwrap().work, Some(w));
+    assert_eq!(
+        adapter.reports.inventory().unwrap().get(id).unwrap().work,
+        Some(w)
+    );
 }
 
 #[test]
@@ -229,14 +232,19 @@ fn per_route_budget_keeps_existing_debt_and_rejects_extra_reservations() {
     c.request_guard(A, FIRST, Operation::Guard).unwrap();
     let w = c.state(A).unwrap().work.unwrap();
     let id = adapter.reserve(w, 0).unwrap();
-    adapter.resources.mark_lost(id, w).unwrap();
+    adapter
+        .reports
+        .inventory()
+        .unwrap()
+        .mark_lost(id, w)
+        .unwrap();
     let _ = c.complete(w, Err(Error::Timeout));
     c.request_guard(A, SECOND, Operation::Guard).unwrap();
     assert_eq!(
         adapter.reserve(c.state(A).unwrap().work.unwrap(), 0),
         Err(Failure::Registry(RegistryError::Exhausted))
     );
-    assert!(adapter.resources.get(id).unwrap().debt);
+    assert!(adapter.reports.inventory().unwrap().get(id).unwrap().debt);
 }
 
 #[test]
@@ -277,4 +285,46 @@ fn tree_reservations_share_a_finite_session_budget_across_handles() {
     assert!(second.admit_tree(A));
     assert!(!first.admit_tree(A));
     assert!(!GuardReports::default().admit_tree(A));
+}
+
+#[test]
+fn completed_inspection_is_scoped_to_the_current_work_and_deadline() {
+    let clock = Arc::new(AtomicU64::new(0));
+    let adapter = LinuxGuard::with_driver(A, Box::new(Readings(vec![(reading(), None); 4])));
+    let reports = adapter.reports();
+    let mut slot = Some(adapter);
+    let mut s = Service::start(core(), Clock::Manual(clock.clone()), |id| {
+        if id == A {
+            Box::new(slot.take().unwrap())
+        } else {
+            Box::<Inventory>::default()
+        }
+    })
+    .unwrap();
+    let guard = send(&s, &reports, FIRST, Operation::Guard);
+    assert_eq!(s.inspection_time(guard.work), Err(Error::StaleEvent));
+    let w = send(&s, &reports, FIRST, Operation::Inspect).work;
+    assert_eq!(s.inspection_time(w), Ok(0));
+    let mut changed = w;
+    changed.deadline += 1;
+    assert_eq!(s.inspection_time(changed), Err(Error::StaleEvent));
+    changed = w;
+    changed.revision += 1;
+    assert_eq!(s.inspection_time(changed), Err(Error::StaleEvent));
+    let next = send(&s, &reports, FIRST, Operation::Inspect).work;
+    assert_eq!(s.inspection_time(w), Err(Error::StaleEvent));
+    clock.store(next.deadline as u64, Ordering::Release);
+    assert_eq!(s.inspection_time(next), Err(Error::Timeout));
+    s.shutdown(Duration::from_secs(2)).unwrap();
+    assert_eq!(s.inspection_time(next), Err(Error::Executor));
+}
+
+#[test]
+fn revoke_invalidates_completed_inspection_without_waiting_for_new_admission() {
+    let (s, reports) = service(vec![(reading(), None); 3]);
+    send(&s, &reports, FIRST, Operation::Guard);
+    let inspection = send(&s, &reports, FIRST, Operation::Inspect);
+    assert!(s.inspection_time(inspection.work).is_ok());
+    s.request_guard(A, FIRST, Operation::Revoke).unwrap();
+    assert_eq!(s.inspection_time(inspection.work), Err(Error::StaleEvent));
 }

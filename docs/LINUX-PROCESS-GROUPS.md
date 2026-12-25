@@ -88,7 +88,7 @@ Ubuntu Server 26.04.1, 7.0.0-48-generic, 2 vCPU, 2048 МиБ, вложенный
 Выполните [предварительную проверку окружения](LAB.md#local-env) из текущего клона. Проверьте происхождение локальной обёртки и пути. Для второго стенда применялась следующая последовательность в Bash.
 
 ```bash
-cargo build --release --locked --offline --example tree_probe --example tree_leaf
+cargo build --release --locked --offline --config 'profile.release.strip="symbols"' --example tree_probe --example tree_leaf
 source ../ng-audit-2.1A.1.D9juTTIl/lab-environment.sh
 test "$NG_LAB_DIR" = "$HOME/Документы/my_apps/ng_lab-verified" || exit 1
 guardian_lab_verified status

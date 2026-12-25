@@ -15,7 +15,7 @@ HERE = Path(__file__).parent
 INPUTS = ("guest.json", "management.pcap")
 
 
-def experiment(root, identity, session, directory, *, applications=False):
+def experiment(root, identity, session, directory, *, applications=False, paths=False):
     observe.check_network(root, session)
     binaries, digest = {}, {}
     for name in ("tree_probe", "tree_leaf"):
@@ -25,7 +25,10 @@ def experiment(root, identity, session, directory, *, applications=False):
         digest[name] = storage.digest(path)
 
     def bundle(run, vm, fault):
-        extra = f"APPS={applications!r}\nBINARIES={binaries!r}\nSHA={digest!r}\n" + (HERE/"tree_guest.py").read_text()
+        extra = f"APPS={applications!r}\nPATHS={paths!r}\nBINARIES={binaries!r}\nSHA={digest!r}\n"
+        if paths:
+            extra += (HERE/"path_guest.py").read_text() + "\n"
+        extra += (HERE/"tree_guest.py").read_text()
         return observe.controller(run, vm, extra=extra)
 
     observe.marker(root, session, "begin")

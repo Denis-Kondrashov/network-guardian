@@ -23,9 +23,12 @@ pub struct GroupView {
     pub assignment: Assignment,
     pub snapshot: GroupSnapshot,
     pub root_state: RootState,
+    /// Live membership registered with Service, including surviving children.
+    pub registered: Option<bool>,
     /// Original, verified parent, even after reparenting or exit.
     pub parents: BTreeMap<ProcessId, ProcessId>,
     pub guard: GuardState,
+    pub local_path: PathSnapshot,
     pub report: Option<Report>,
     pub cleanup_pending: bool,
     pub last_error: Option<GroupError>,
@@ -123,6 +126,21 @@ impl Entry {
             configured_route_name: route_name(config, assignment),
             assignment,
             snapshot: s.clone(),
+            registered: match s.phase {
+                GroupPhase::Reserved | GroupPhase::Empty | GroupPhase::Cleaned => Some(false),
+                GroupPhase::Starting | GroupPhase::Running | GroupPhase::Descendants
+                    if self
+                        .report
+                        .as_ref()
+                        .is_some_and(|r| attributed(self.key, s, r))
+                        && s.members
+                            .as_ref()
+                            .is_some_and(|members| !members.is_empty()) =>
+                {
+                    Some(true)
+                }
+                _ => None,
+            },
             root_state: if s.root_exit.is_some() {
                 RootState::Exited
             } else if s
@@ -136,8 +154,10 @@ impl Entry {
             },
             parents: self.parents.clone(),
             guard,
+            local_path: self.path.snapshot,
             report: self.report.clone(),
-            cleanup_pending: s.guard_debt
+            cleanup_pending: self.path.snapshot.outstanding != 0
+                || s.guard_debt
                 || s.phase == GroupPhase::Empty
                 || s.cleanup_requested && s.phase != GroupPhase::Cleaned,
             last_error: self.error,

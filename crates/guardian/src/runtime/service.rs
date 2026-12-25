@@ -331,6 +331,30 @@ impl Service {
 }
 
 impl ServiceClient {
+    /// Fence a local observation against a completed Inspect. Its original
+    /// deadline is an upper bound, never a new transport permission.
+    pub fn inspection_time(&self, work: Work) -> Result<u64, Error> {
+        let c = self.shared.lock()?;
+        let binding = work.binding.ok_or(Error::StaleEvent)?;
+        let route = work.instance.route;
+        let status = c.guard(route, binding.group)?.ok_or(Error::StaleEvent)?;
+        if work.operation != Operation::Inspect
+            || c.state(route)?.instance != work.instance
+            || status.work != Some(work)
+            || status.operation != work.operation
+            || status.evidence.binding != binding
+            || status.evidence.state != crate::guard::GuardState::Confirmed
+            || status.error.is_some()
+            || status.debt
+        {
+            return Err(Error::StaleEvent);
+        }
+        if u128::from(c.now) >= work.deadline {
+            return Err(Error::Timeout);
+        }
+        Ok(c.now)
+    }
+
     pub fn command(&self, id: u64, expected: Version, action: Action) -> Result<(), Error> {
         if let Action::Replace(candidate) = action {
             let (old, servers, specs) = {

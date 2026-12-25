@@ -253,10 +253,10 @@ fn main() -> Result<()> {
                 Err(GroupError::Protocol)
             }
         }
-        [_, mode, id, run] if mode == "applications" => {
+        [_, mode, id, run] if mode == "applications" || mode == "paths" => {
             let guest = DisposableGuest::verify(id, run)?;
             send(json!({"manager":std::process::id()}))?;
-            applications::run(guest).map_err(|e| {
+            applications::run(guest, mode == "paths").map_err(|e| {
                 eprintln!("applications: {e:?}");
                 GroupError::Protocol
             })

@@ -1,5 +1,7 @@
 //! Saved intentions, live trees and their independent evidence. All mutations
 //! on a launch require the opaque key returned by prepare, never a bare PID.
+mod path;
+pub use path::*;
 mod view;
 pub use view::*;
 
@@ -43,6 +45,7 @@ struct Entry {
     route: Route,
     revision: u64,
     live: Option<ManagedProcessGroup>,
+    path: GuardedLocalPath,
     snapshot: GroupSnapshot,
     parents: BTreeMap<ProcessId, ProcessId>,
     report: Option<Report>,
@@ -206,6 +209,7 @@ impl ApplicationManager {
             Ok(report)
         });
         self.reload_error = result.as_ref().err().map(ToString::to_string);
+        self.recheck_paths(None);
         result
     }
 
@@ -303,6 +307,7 @@ impl ApplicationManager {
                 route: route.clone(),
                 revision: self.revision(),
                 live: Some(tree),
+                path: GuardedLocalPath::default(),
                 snapshot,
                 parents: BTreeMap::new(),
                 report: None,
@@ -357,8 +362,15 @@ impl ApplicationManager {
         if let Err(e) = result {
             entry.error = Some(e);
         }
+        let invalidate = s.cleanup_requested
+            || !matches!(s.phase, GroupPhase::Running | GroupPhase::Descendants)
+            || s.guard_debt
+            || entry.report.is_none();
         if s.phase == GroupPhase::Cleaned {
             entry.live = None;
+        }
+        if invalidate && entry.path.snapshot.port.is_some() {
+            self.close_path(key, Some(PathError::Cancelled));
         }
         result
     }
@@ -396,6 +408,7 @@ impl ApplicationManager {
 
     pub fn refresh(&mut self, key: LaunchId) -> Result<GroupView> {
         self.change(key, ManagedProcessGroup::observe)?;
+        self.recheck_path(key);
         self.group(key.number()).ok_or(GroupError::Unknown)
     }
 
@@ -404,6 +417,7 @@ impl ApplicationManager {
     }
 
     pub fn stop(&mut self, key: LaunchId) -> Result<()> {
+        self.close_path(key, None);
         self.change(key, ManagedProcessGroup::stop).map(drop)
     }
 
@@ -411,6 +425,7 @@ impl ApplicationManager {
         if self.entry(key)?.live.is_none() {
             return Ok(());
         }
+        self.close_path(key, None);
         self.change(key, ManagedProcessGroup::cleanup).map(drop)
     }
 
@@ -424,6 +439,7 @@ impl ApplicationManager {
             .collect();
         let mut result = Ok(());
         for key in keys {
+            self.close_path(key, None);
             if let Err(e) = self.change(key, ManagedProcessGroup::shutdown) {
                 result = Err(failure(e));
             }

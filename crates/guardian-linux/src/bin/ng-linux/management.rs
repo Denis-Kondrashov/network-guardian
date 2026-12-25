@@ -33,8 +33,18 @@ fn group(g: &GroupView, tree: bool) -> Value {
         "assignment":g.assignment,"generation":s.binding.generation,"route_generation":s.instance.generation,
         "root":process(g.id.root()),"root_state":format!("{:?}",g.root_state),"root_exit":s.root_exit.map(|e|e.success()),
         "started":s.started,"descendants":s.descendants(),"phase":format!("{:?}",s.phase),
-        "guard":format!("{:?}",g.guard),"guard_debt":s.guard_debt,"cleanup_pending":g.cleanup_pending,
+        "registered":g.registered,"guard":format!("{:?}",g.guard),"guard_debt":s.guard_debt,"cleanup_pending":g.cleanup_pending,
         "last_error":error(g.last_error),"work":s.work.map(|w|w.sequence)});
+    let p = g.local_path;
+    data["local_path"] = json!({
+        "phase":format!("{:?}",p.phase),
+        "permitted":p.phase==guardian_linux::management::PathPhase::Permitted,
+        "flow":p.flow.map(|id|id.get()),"port":p.port,"work":p.work.map(|w|w.sequence),
+        "revision":p.revision,"engine_generation":p.engine.map(|i|i.generation),
+        "engine_resource":p.engine_resource.map(|id|id.get()),
+        "delivery":p.delivery.map(|d|json!({"member":process(d.member),"work":d.work.sequence,"flow":d.flow.get()})),
+        "shutdown":p.shutdown,"outstanding":p.outstanding,"error":p.error.map(|e|format!("{e:?}"))
+    });
     if tree {
         data["members"]=json!(s.members.as_ref().map(|members| members.iter().map(|(id,file)| {
             json!({"process":process(*id),"original_parent":g.parents.get(id).copied().map(process),"executable":file})
@@ -91,6 +101,25 @@ pub fn render(
                 lines.push(format!("#{} {} · корень {} {:?} · {:?} · потомков {} · {:?} → {:?} · {:?} · Guard {:?} · долг {} · ошибка {}",
                     g.id.number(),g.name,g.id.root().pid,g.root_state,s.phase,s.descendants().map_or("Unknown".into(),|n|n.to_string()),
                     g.assignment.observed,g.assignment.desired,g.assignment.state,g.guard,g.cleanup_pending,error(g.last_error).as_deref().unwrap_or("—")));
+                lines.push(format!(
+                    "  Регистрация {}",
+                    g.registered.map_or("Unknown", |yes| if yes {
+                        "подтверждена"
+                    } else {
+                        "нет"
+                    })
+                ));
+                let p = g.local_path;
+                lines.push(format!(
+                    "  Локальный путь {:?} · доставка {} · долг потоков {} · ошибка {}",
+                    p.phase,
+                    p.delivery.map_or("не подтверждена".into(), |d| format!(
+                        "PID {}, Work {}",
+                        d.member.pid, d.work.sequence
+                    )),
+                    p.outstanding,
+                    p.error.map_or("—".into(), |e| format!("{e:?}"))
+                ));
                 if tree {
                     if let Some(members) = &s.members {
                         for (id, exe) in members {

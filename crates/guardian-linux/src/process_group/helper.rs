@@ -160,6 +160,7 @@ pub fn member(depth: usize, after_exec: bool) -> Result<()> {
     stream.write_all(if after_exec && depth != 0 { b"T" } else { b"R" })?;
     let mut started = false;
     let mut child = None;
+    let mut messages = 0_u64;
     loop {
         match wait(&mut stream)? {
             b'P' => {
@@ -170,6 +171,22 @@ pub fn member(depth: usize, after_exec: bool) -> Result<()> {
                 stream.write_all(b"P")?;
             }
             b'X' => return Ok(()),
+            b'M' if started => {
+                // The member supplies its own payload. No IP descriptor
+                // or choice of destination crosses the private lane.
+                messages = messages.checked_add(1).ok_or(GroupError::Limit)?;
+                stream.write_all(&std::process::id().to_be_bytes())?;
+                stream.write_all(&messages.to_be_bytes())?;
+            }
+            b'D' if started => {
+                let udp = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+                let errno = match udp.send_to(b"ng-direct", (std::net::Ipv4Addr::LOCALHOST, 24002))
+                {
+                    Ok(_) => 0,
+                    Err(error) => error.raw_os_error().unwrap_or(-1),
+                };
+                stream.write_all(&errno.to_be_bytes())?;
+            }
             b'S' if started && depth + 1 < LANES && child.is_none() => {
                 let process = Command::new(directory.join("tree_probe"))
                     .env_clear()

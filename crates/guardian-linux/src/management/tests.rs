@@ -8,7 +8,7 @@ use guardian::{
 };
 use guardian_config::{AppChange, ApplicationState, Change};
 
-fn fixture() -> (Config, Entry) {
+pub(super) fn fixture() -> (Config, Entry) {
     let c = Config::default()
         .changed(Change::Add("one"))
         .unwrap()
@@ -88,6 +88,7 @@ fn fixture() -> (Config, Entry) {
         route: c.routes[0].clone(),
         revision: c.revision,
         live: None,
+        path: GuardedLocalPath::default(),
         snapshot,
         parents: BTreeMap::new(),
         report: Some(report),

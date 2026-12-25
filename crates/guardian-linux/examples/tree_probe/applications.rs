@@ -59,9 +59,12 @@ fn emit(app: &mut ApplicationManager, step: usize, extra: Value) -> io::Result<(
             row
         })
         .collect();
+    let paths = extra.get("paths").is_some();
     let (_, cli, text) = check(management::render(
         app,
-        if step == 0 {
+        if paths {
+            &["groups"]
+        } else if step == 0 {
             &["apps"]
         } else {
             &["group", "tree", "1"]
@@ -73,7 +76,7 @@ fn emit(app: &mut ApplicationManager, step: usize, extra: Value) -> io::Result<(
         json!({"case":step,"revision":app.revision(),"engines":engines,"groups":snapshots,
         "cli":cli,"text":text,"extra":extra}),
     ))?;
-    if step < 4 {
+    if (!paths && step < 4) || (paths && step == 2) {
         check(send(
             json!({"wakeups":app.service_wakeups().unwrap()-before}),
         ))?;
@@ -81,7 +84,7 @@ fn emit(app: &mut ApplicationManager, step: usize, extra: Value) -> io::Result<(
     Ok(())
 }
 
-pub(super) fn run(guest: DisposableGuest) -> io::Result<()> {
+pub(super) fn run(guest: DisposableGuest, paths: bool) -> io::Result<()> {
     let folder = std::env::current_exe()?.parent().unwrap().to_owned();
     let profile = folder.join("profile");
     fs::create_dir(&profile)?;
@@ -109,9 +112,16 @@ pub(super) fn run(guest: DisposableGuest) -> io::Result<()> {
     let end = Instant::now() + Duration::from_secs(5);
     while app.engines().summary()?.running != 2 {
         assert!(Instant::now() < end);
-        app.engines().next_event(Duration::from_millis(20))?;
+        app.next_engine_event(Duration::from_millis(20))?;
     }
     assert!(!app.reload()?.changed);
+    if paths {
+        path_trial(&mut app, probe, leaf)?;
+        app.shutdown()?;
+        assert_eq!(app.summary()?.engines.resources, 0);
+        drop(app);
+        return fs::remove_dir_all(profile);
+    }
     emit(&mut app, 0, Value::Null)?;
     let begin = Instant::now();
     let main = start(&mut app, probe)?;
@@ -175,7 +185,7 @@ pub(super) fn run(guest: DisposableGuest) -> io::Result<()> {
     let end = Instant::now() + Duration::from_secs(4);
     while app.engines().summary()?.running != 2 {
         assert!(Instant::now() < end);
-        app.engines().next_event(Duration::from_millis(20))?;
+        app.next_engine_event(Duration::from_millis(20))?;
     }
     emit(
         &mut app,
@@ -208,4 +218,96 @@ pub(super) fn run(guest: DisposableGuest) -> io::Result<()> {
         .all(|g| g.snapshot.phase == GroupPhase::Cleaned && g.snapshot.guard_debt));
     drop(app);
     fs::remove_dir_all(profile)
+}
+
+fn path_trial(
+    app: &mut ApplicationManager,
+    probe: ApplicationId,
+    leaf: ApplicationId,
+) -> io::Result<()> {
+    use guardian_linux::management::PathError;
+    let work = |app: &ApplicationManager, k: LaunchId| {
+        app.group(k.number()).unwrap().snapshot.work.unwrap()
+    };
+    let a = check(app.prepare(probe))?;
+    let armed = check(app.register_root(a))?;
+    let b = start(app, leaf)?;
+    let early = app.prepare_local(a, armed).unwrap_err();
+    assert_eq!(early, PathError::Group(GroupError::WrongPhase));
+    emit(app, 0, json!({"paths":true,"early":format!("{early:?}")}))?;
+
+    check(app.launch(a, armed))?;
+    let da = check(app.probe_local_drop(a, a.root()))?;
+    let db = check(app.probe_local_drop(b, b.root()))?;
+    let begin = Instant::now();
+    let prepared = check(app.prepare_local(a, work(app, a)))?;
+    let prepare_us = begin.elapsed().as_micros();
+    assert_eq!(
+        app.deliver_local(prepared, a.root()),
+        Err(PathError::WrongPhase)
+    );
+    emit(
+        app,
+        1,
+        json!({"paths":true,"prepare_us":prepare_us,"direct":[da,db]}),
+    )?;
+
+    let begin = Instant::now();
+    let pa = check(app.permit_local(prepared))?;
+    let permit_us = begin.elapsed().as_micros();
+    let pa = check(app.deliver_local(pa, a.root()))?;
+    assert_eq!(app.revoke_local(prepared), Err(PathError::Stale));
+    assert_eq!(app.deliver_local(pa, b.root()), Err(PathError::Owner));
+    let pb = check(app.prepare_local(b, work(app, b)))?;
+    let pb = check(app.permit_local(pb))?;
+    let pb = check(app.deliver_local(pb, b.root()))?;
+    emit(app, 2, json!({"paths":true,"permit_us":permit_us}))?;
+
+    let child = check(app.spawn_descendant(a, a.root()))?;
+    check(app.exec_descendant(a, child))?;
+    check(app.stop_member(a, a.root()))?;
+    let pa = check(app.deliver_local(pa, child))?;
+    emit(app, 3, json!({"paths":true}))?;
+
+    // The observer has closed only A's accepted connection.
+    let begin = Instant::now();
+    let loss = app.observe_local(pa).unwrap_err();
+    let detect_us = begin.elapsed().as_micros();
+    assert_eq!(app.deliver_local(pa, child), Err(PathError::Stale));
+    let da = check(app.probe_local_drop(a, child))?;
+    let pb = check(app.deliver_local(pb, b.root()))?;
+    emit(
+        app,
+        4,
+        json!({"paths":true,"loss":format!("{loss:?}"),"direct":[da],"detect_us":detect_us}),
+    )?;
+
+    let next = check(app.prepare_local(a, work(app, a)))?;
+    assert_eq!(app.revoke_local(pa), Err(PathError::Stale));
+    let next = check(app.permit_local(next))?;
+    let next = check(app.deliver_local(next, child))?;
+    emit(app, 5, json!({"paths":true}))?;
+
+    let begin = Instant::now();
+    check(app.revoke_local(next))?;
+    let revoke_us = begin.elapsed().as_micros();
+    assert_eq!(app.deliver_local(next, child), Err(PathError::Stale));
+    let da = check(app.probe_local_drop(a, child))?;
+    let pb = check(app.deliver_local(pb, b.root()))?;
+    emit(
+        app,
+        6,
+        json!({"paths":true,"direct":[da],"revoke_us":revoke_us}),
+    )?;
+
+    check(app.stop(a))?;
+    check(app.cleanup(a))?;
+    let pb = check(app.observe_local(pb))?;
+    emit(app, 7, json!({"paths":true}))?;
+    let pb = check(app.deliver_local(pb, b.root()))?;
+    emit(app, 8, json!({"paths":true}))?;
+    check(app.revoke_local(pb))?;
+    check(app.stop(b))?;
+    check(app.cleanup(b))?;
+    emit(app, 9, json!({"paths":true}))
 }

@@ -428,6 +428,25 @@ impl ResourceInventory {
         Ok(())
     }
 
+    /// Dropping a broker socket ends our ability to use it. It cannot
+    /// prove absence of all kernel references or discharge Guard debt.
+    pub(crate) fn abandon_flow(&mut self, id: ResourceId, work: Work) -> Result<(), RegistryError> {
+        let record = self
+            .records
+            .get_mut(&id)
+            .ok_or(RegistryError::UnknownResource)?;
+        if record.kind != ResourceKind::Flow
+            || record.work != Some(work)
+            || record.owner != ResourceOwner::from(work)
+        {
+            return Err(RegistryError::Stale);
+        }
+        record.lifecycle = Lifecycle::CleanupIncomplete;
+        record.expected = Presence::Absent;
+        record.debt = true;
+        Ok(())
+    }
+
     /// Drop accounting only after a verified end to this exact lifetime.
     pub fn retire(&mut self, id: ResourceId, owner: ResourceOwner) -> Result<(), RegistryError> {
         let r = self.get(id).ok_or(RegistryError::UnknownResource)?;

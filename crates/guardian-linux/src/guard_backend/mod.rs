@@ -77,12 +77,19 @@ pub struct Report {
 
 #[derive(Clone, Default)]
 pub struct GuardReports {
+    // One inventory per route, including flows. Never hold this lock
+    // across a system call, a Service operation or publication of a report.
+    resources: Arc<Mutex<ResourceInventory>>,
     latest: Arc<Mutex<BTreeMap<Group, Report>>>,
     route: Option<RouteId>,
     // Admission is bounded even when a request fails before inventory registration.
     remaining: Arc<AtomicUsize>,
 }
 impl GuardReports {
+    pub(crate) fn inventory(&self) -> Result<std::sync::MutexGuard<'_, ResourceInventory>> {
+        self.resources.lock().map_err(|_| Failure::Unverified)
+    }
+
     pub(crate) fn admit_tree(&self, route: RouteId) -> bool {
         self.route == Some(route)
             && self
@@ -100,12 +107,11 @@ trait Driver: Send {
     fn perform(&mut self, work: Work, ctx: &Context<'_>, observed: &mut Readback) -> Result<()>;
 }
 
-const DEFAULT_LIMIT: usize = 256;
+pub(crate) const DEFAULT_LIMIT: usize = 256;
 
 pub struct LinuxGuard {
     route: RouteId,
     driver: Box<dyn Driver>,
-    resources: ResourceInventory,
     reports: GuardReports,
     pending: Option<Report>,
     limit: usize,
@@ -127,7 +133,6 @@ impl LinuxGuard {
         Self {
             route,
             driver,
-            resources: ResourceInventory::default(),
             reports: GuardReports {
                 route: Some(route),
                 remaining: Arc::new(AtomicUsize::new(DEFAULT_LIMIT)),
@@ -164,23 +169,32 @@ impl LinuxGuard {
         if u128::from(now) >= work.deadline {
             return Err(Failure::Timeout);
         }
+        let mut resources = self.reports.inventory()?;
         if let Some(old) = self.pending.take() {
-            self.resources.mark_lost(old.id, old.work)?;
+            resources.mark_lost(old.id, old.work)?;
         }
-        let current = self.resources.for_group(binding.group).next().map(|r| r.id);
+        let current = resources
+            .for_group(binding.group)
+            .find(|r| r.kind == ResourceKind::GuardPolicy)
+            .map(|r| r.id);
         let id = match current {
             Some(id) => id,
             None => {
-                if self.resources.records.len() >= self.limit {
+                if resources
+                    .records
+                    .values()
+                    .filter(|r| r.kind == ResourceKind::GuardPolicy)
+                    .count()
+                    >= self.limit
+                {
                     return Err(RegistryError::Exhausted.into());
                 }
-                let id = self.resources.next_id()?;
-                self.resources
-                    .register(id, ResourceKind::GuardPolicy, work.into())?;
+                let id = resources.next_id()?;
+                resources.register(id, ResourceKind::GuardPolicy, work.into())?;
                 id
             }
         };
-        self.resources.begin(id, work, now)?;
+        resources.begin(id, work, now)?;
         Ok(id)
     }
 
@@ -192,8 +206,9 @@ impl LinuxGuard {
         let binding = work.binding.ok_or(Failure::Unverified)?;
         let obs = &report.observed;
         report.status = status;
+        let mut resources = self.reports.inventory()?;
         if status.is_none() {
-            self.resources.mark_lost(report.id, work)?;
+            resources.mark_lost(report.id, work)?;
             report.outcome = Outcome::Stale;
         } else {
             let presence = match obs.named {
@@ -211,12 +226,13 @@ impl LinuxGuard {
                 presence,
                 guard: status,
             };
-            report.outcome = self.resources.apply(&observation, now).outcome;
+            report.outcome = resources.apply(&observation, now).outcome;
             if matches!(report.outcome, Outcome::Stale | Outcome::FinishPrevious) {
-                self.resources.mark_lost(report.id, work)?;
+                resources.mark_lost(report.id, work)?;
             }
         }
-        report.debt = self.resources.get(report.id).is_none_or(|r| r.debt);
+        report.debt = resources.get(report.id).is_none_or(|r| r.debt);
+        drop(resources);
         self.reports
             .latest
             .lock()
