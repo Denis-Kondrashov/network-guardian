@@ -18,7 +18,9 @@
 Для проверки доставки и наблюдения за пакетами доступна отдельная [лаборатория Ubuntu на KVM](docs/LAB.md). Команды модели ниже работают без VM и скачивания образа.
 
 <a id="routes"></a>
-## Сохранение маршрутов
+## Сохранение маршрутов и назначений приложений
+
+[Правила приложений](docs/APPLICATION-RULES.md) связывают весь ProcessTree с устойчивым ID маршрута. Команды `ng-linux app --help` и `app list --json` показывают доступные операции и настройки. Профили v1 читаются без перезаписи. Первая правка переводит профиль в v2. Для старого CLI понадобится отдельная копия v1.
 
 [ng-linux](docs/CONFIGURATION.md) управляет профилями через отдельные запуски CLI. На новом компьютере сначала заполните кеш зависимостей командой `cargo fetch --locked`. Далее сборка и проверки работают офлайн.
 
@@ -37,7 +39,12 @@ cargo build --locked --offline --bin ng-linux
   "$cli" route add USA
   "$cli" route add France
   "$cli" route list
+  "$cli" app add VSCode --route Germany --path /opt/test/code
+  "$cli" app add Git --route USA --path /opt/test/git
   "$cli" route rename Germany Europe
+  "$cli" app list --route Europe
+  "$cli" app show Git --json
+  "$cli" app validate
   "$cli" route set USA --auto-restart false
   "$cli" route set USA --initial-delay 2
   "$cli" route set USA --max-delay 30
@@ -51,7 +58,7 @@ cargo build --locked --offline --bin ng-linux
 )
 ```
 
-Europe сохраняет ID Germany. Статус `unconfigured` означает отсутствие транспорта. Редактирование профиля не запускает процессы и не меняет сеть. Для удаления сначала выполните `route disable NAME`, затем `route remove NAME`. [Схема, все команды и явное восстановление](docs/CONFIGURATION.md).
+Europe сохраняет ID Germany. Статус `unconfigured` означает отсутствие транспорта. Редактирование профиля не запускает процессы и не меняет сеть. Для удаления маршрута сначала перенесите или удалите ссылающиеся на него правила, затем выполните `route disable NAME`, затем `route remove NAME`. [Схема, все команды и явное восстановление](docs/CONFIGURATION.md).
 
 ## Управление процессами из сохранённого профиля
 

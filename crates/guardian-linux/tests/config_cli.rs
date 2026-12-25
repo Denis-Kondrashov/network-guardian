@@ -251,3 +251,165 @@ fn refuses_to_initialize_inside_a_checkout() {
     h.fail(&["config", "init"], 1);
     assert!(!h.path().exists());
 }
+
+#[test]
+fn application_cli_persists_tree_rules_and_requires_confirmations() {
+    let h = Home::new();
+    assert!(h.run(&["app", "--help"]).contains("remove NAME --confirm"));
+    assert!(!h.path().exists());
+    h.run(&["config", "init"]);
+    for route in ["Germany", "USA", "France", "Netherlands"] {
+        h.run(&["route", "add", route]);
+    }
+    for (name, route, path) in [
+        ("Chrome", "Germany", "/opt/test/chrome"),
+        ("Firefox", "USA", "/opt/test/firefox"),
+        ("VSCode", "Germany", "/opt/test/code"),
+        ("Git", "USA", "/opt/test/git"),
+        ("Telegram", "Netherlands", "/opt/test/telegram"),
+    ] {
+        h.run(&["app", "add", name, "--route", route, "--path", path]);
+    }
+    let all = h.json(&["app", "list", "--json"]);
+    assert_eq!(all["applications"].as_array().unwrap().len(), 5);
+    let de = h.json(&["app", "list", "--route", "Germany", "--json"]);
+    assert_eq!(
+        de["applications"],
+        serde_json::json!([all["applications"][0], all["applications"][2]])
+    );
+    let chrome = &de["applications"][0];
+    assert_eq!(chrome["selector"]["platform"], "Linux");
+    assert_eq!(chrome["selector"]["path"], "/opt/test/chrome");
+    assert_eq!(chrome["scope"], "ProcessTree");
+    assert_eq!(chrome["identity"], "unverified");
+    assert_eq!(chrome["application_state"], "Unknown");
+    assert_eq!(chrome["observed"], "Unknown");
+    h.run(&["route", "rename", "Germany", "Europe"]);
+    let show = || h.json(&["app", "show", "Chrome", "--json"]);
+    let renamed = show();
+    assert_eq!(renamed["id"], chrome["id"]);
+    assert_eq!(renamed["route_id"], chrome["route_id"]);
+    assert_eq!(renamed["route_name"], "Europe");
+    h.run(&["app", "set", "Chrome", "--route", "France"]);
+    h.run(&["route", "disable", "France"]);
+    let blocked = show();
+    assert_eq!(blocked["desired"]["RouteDisabled"], 3);
+    assert_eq!(blocked["enabled"], true);
+    assert_eq!(blocked["route_enabled"], false);
+    assert!(h
+        .run(&["app", "show", "Chrome"])
+        .contains("маршрут отключён"));
+    h.fail(&["route", "remove", "France"], 1);
+    h.fail(
+        &[
+            "app",
+            "add",
+            "same",
+            "--route",
+            "USA",
+            "--path",
+            "/opt/test/chrome",
+        ],
+        1,
+    );
+    h.fail(&["app", "set", "Chrome", "--route", "missing"], 1);
+    h.fail(&["app", "list", "--route", "missing"], 1);
+    h.fail(&["app", "disable", "Chrome"], 2);
+    h.fail(&["app", "remove", "Chrome"], 2);
+    h.fail(&["app", "remove", "Chrome", "--confirm", "other"], 2);
+    assert_eq!(show(), blocked);
+    h.run(&["app", "disable", "Chrome", "--confirm"]);
+    assert_eq!(show()["desired"], "RuleDisabled");
+    h.fail(&["route", "remove", "France"], 1);
+    h.run(&["app", "enable", "Chrome"]);
+    assert_eq!(show()["enabled"], true);
+    h.run(&["app", "rename", "Chrome", "Браузер"]);
+    let new = h.json(&["app", "show", "Браузер", "--json"]);
+    assert_eq!(new["id"], chrome["id"]);
+    assert_eq!(new["route_id"], 3);
+    h.run(&["app", "remove", "Браузер", "--confirm"]);
+    h.fail(&["app", "show", "Браузер"], 1);
+    h.run(&["route", "remove", "France"]);
+    assert_eq!(h.json(&["app", "validate", "--json"])["applications"], 4);
+}
+
+#[test]
+fn application_cli_migrates_only_on_edit_and_can_restore_v1_settings() {
+    let h = Home::new();
+    h.run(&["config", "init"]);
+    let legacy = b"version = 1\nrevision = 8\nnext_id = 4\nservers = []\nroutes = []\n[settings]\nenable_new_routes = true\n";
+    fs::write(h.path(), legacy).unwrap();
+    h.run(&["app", "list"]);
+    h.run(&["app", "validate"]);
+    h.run(&["config", "show"]);
+    assert_eq!(fs::read(h.path()).unwrap(), legacy);
+    h.run(&["route", "add", "A"]);
+    assert_eq!(h.json(&["config", "show", "--json"])["version"], 2);
+    h.run(&["config", "restore", "--confirm"]);
+    let restored = h.json(&["config", "show", "--json"]);
+    assert_eq!(restored["routes"], serde_json::json!([]));
+    assert_eq!(restored["next_id"], 5);
+    assert_eq!(restored["revision"], 10);
+}
+
+#[test]
+fn concurrent_application_writers_and_invalid_input_do_not_lose_data() {
+    let h = Home::new();
+    h.run(&["config", "init"]);
+    h.run(&["route", "add", "A"]);
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .open(h.path().with_file_name("store.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let children = ["one", "two"].map(|name| {
+        h.cli()
+            .args([
+                "app",
+                "add",
+                name,
+                "--path",
+                &format!("/{name}"),
+                "--route",
+                "A",
+            ])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    });
+    drop(lock);
+    for child in children {
+        success(child.wait_with_output().unwrap());
+    }
+    let list = h.json(&["app", "list", "--json"]);
+    assert_eq!(list["revision"], 4);
+    assert_eq!(list["applications"][0]["id"], 1);
+    assert_eq!(list["applications"][1]["id"], 2);
+    for name in ["one", "two"] {
+        assert_eq!(h.json(&["app", "show", name, "--json"])["name"], name);
+    }
+    fs::write(h.path(), "version = 2\ninvalid = true").unwrap();
+    h.fail(&["app", "validate"], 1);
+    h.fail(&["app", "remove", "two", "--confirm"], 1);
+    assert_eq!(
+        fs::read_to_string(h.path()).unwrap(),
+        "version = 2\ninvalid = true"
+    );
+}
+
+#[test]
+fn invalid_app_json_command_reports_structured_error_without_echoing_input() {
+    let h = Home::new();
+    h.run(&["config", "init"]);
+    fs::write(h.path(), "version = 2\nprivate_test_data = 9").unwrap();
+    let out = h
+        .cli()
+        .args(["app", "validate", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert!(!error["errors"].as_array().unwrap().is_empty());
+    assert!(!error.to_string().contains("private_test_data"));
+}

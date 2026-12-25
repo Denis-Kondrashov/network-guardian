@@ -89,7 +89,7 @@ impl HistoryWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use guardian_config::{LastSeen, VERSION};
+    use guardian_config::{LastSeen, HISTORY_VERSION};
 
     #[test]
     fn delayed_consumer_gets_one_wakeup_and_latest_absolute_counts() {
@@ -100,7 +100,7 @@ mod tests {
         };
         for exits in [1, 1, 2, 2, 3, 3] {
             sink.submit(History {
-                version: VERSION,
+                version: HISTORY_VERSION,
                 config_revision: 5,
                 routes: vec![LastSeen {
                     id: 9,

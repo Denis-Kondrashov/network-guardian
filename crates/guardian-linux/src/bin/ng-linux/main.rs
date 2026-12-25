@@ -1,3 +1,4 @@
+mod app;
 mod config;
 mod demo;
 mod foreground;
@@ -33,9 +34,10 @@ fn main() -> ExitCode {
     let result = match (cmd.and_then(|s| s.to_str()), option, extra) {
         (Some("--help"), None, None) => writeln!(out, "{HELP}\n{}", config::USAGE),
         (Some("--version"), None, None) => writeln!(out, "ng-linux {}", env!("CARGO_PKG_VERSION")),
-        (Some("config" | "route" | "state"), _, _) => {
+        (Some("app" | "config" | "route" | "state"), _, _) => {
             let parsed: Option<Vec<_>> = raw.iter().map(|s| s.to_str()).collect();
             match parsed {
+                Some(args) if args.first() == Some(&"app") => app::run(&mut out, &args[1..]),
                 Some(args) => config::run(&mut out, &args),
                 None => Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -72,7 +74,15 @@ fn main() -> ExitCode {
         }
     };
     if let Err(e) = result.and_then(|()| out.flush()) {
-        let _ = writeln!(io::stderr(), "ng-linux: {e}");
+        if raw.first().is_some_and(|a| a == "app") && raw.last().is_some_and(|a| a == "--json") {
+            let _ = writeln!(
+                io::stderr(),
+                "{}",
+                serde_json::json!({"errors":[e.to_string()]})
+            );
+        } else {
+            let _ = writeln!(io::stderr(), "ng-linux: {e}");
+        }
         return if e.kind() == io::ErrorKind::InvalidInput {
             ExitCode::from(2)
         } else {

@@ -208,6 +208,7 @@ struct Lineage {
     controlled: bool,
     app: App,
     origin: Origin,
+    has_tree_rule: bool,
     // Only distinct ancestor applications matter for mandatory bindings.
     apps: Vec<App>,
     custom: Option<Arc<Names>>,
@@ -274,13 +275,16 @@ impl Processes {
                 controlled: origin == Origin::Controlled,
                 app,
                 origin,
+                has_tree_rule: false,
                 apps: vec![],
                 custom: None,
             },
         };
         lineage.app = app;
         lineage.origin = origin;
-        if let App::Custom(key) = app {
+        if matches!(app, App::TreeRoot(_)) {
+            lineage.has_tree_rule = true;
+        } else if let App::Custom(key) = app {
             Names::insert(&mut lineage.custom, key, key);
         } else if !lineage.apps.contains(&app) {
             lineage.apps.push(app);
@@ -361,6 +365,17 @@ fn binding(profile: &Rules, tree: &Lineage) -> Result<Option<RouteId>, Block> {
         selected = Some(*route);
         Ok(())
     };
+    // A user selector describes a standalone launch. Nested selectors
+    // inherit the root. Mandatory bindings below still have veto power.
+    if tree.has_tree_rule {
+        if !matches!(tree.root_app, App::TreeRoot(_)) {
+            return Err(Block::UnknownOwner);
+        }
+        add(profile
+            .apps
+            .get(&tree.root_app)
+            .ok_or(Block::UnknownOwner)?)?;
+    }
     for app in &tree.apps {
         if let Some(route) = profile.apps.get(app) {
             add(route)?;

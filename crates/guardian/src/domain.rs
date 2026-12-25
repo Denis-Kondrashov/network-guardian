@@ -42,6 +42,8 @@ pub enum App {
     Python,
     Node,
     Custom(u32),
+    /// Persistent user rule selected only at a controlled tree boundary.
+    TreeRoot(u32),
     DockerCli,
     Other,
 }

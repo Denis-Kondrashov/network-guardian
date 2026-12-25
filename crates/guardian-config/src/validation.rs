@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 pub(crate) fn version(v: u32) -> Result<()> {
     if v != VERSION {
-        return Err(Error::Version(v));
+        return Err(Error::Version(v.into()));
     }
     Ok(())
 }
@@ -32,15 +32,7 @@ impl Config {
                 return Err(Error::Invalid("Конфликт ID маршрута или next_id"));
             }
             let name = &r.name;
-            if name.is_empty()
-                || name.trim() != name
-                || name.chars().count() > 128
-                || name.chars().any(invalid_character)
-            {
-                return Err(Error::Invalid(
-                    "Имя должно содержать 1–128 символов без управляющих знаков и краевых пробелов",
-                ));
-            }
+            validate_name(name)?;
             if !names.insert(name.to_lowercase()) {
                 return Err(Error::Invalid("Имя маршрута уже используется"));
             }
@@ -56,13 +48,28 @@ impl Config {
         {
             return Err(Error::Invalid("Нет основного маршрута"));
         }
-        Ok(())
+        self.validate_applications(&ids)
     }
+}
+
+pub(crate) fn validate_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name.trim() != name
+        || name.chars().count() > 128
+        || name.chars().any(invalid_character)
+    {
+        return Err(Error::Invalid(
+            "Имя должно содержать 1–128 символов без управляющих знаков и краевых пробелов",
+        ));
+    }
+    Ok(())
 }
 
 impl History {
     pub(crate) fn validate(&self) -> Result<()> {
-        version(self.version)?;
+        if self.version != crate::HISTORY_VERSION {
+            return Err(Error::Version(self.version.into()));
+        }
         let mut ids = BTreeSet::new();
         if self.config_revision == 0
             || self
@@ -76,7 +83,7 @@ impl History {
     }
 }
 
-fn invalid_character(c: char) -> bool {
+pub(crate) fn invalid_character(c: char) -> bool {
     c.is_control()
         || matches!(c,
         '\u{061c}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'

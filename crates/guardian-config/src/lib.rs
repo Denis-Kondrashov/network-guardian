@@ -1,4 +1,6 @@
 //! Portable schema, validation, core adapter and transactional local storage.
+mod applications;
+pub use applications::*;
 mod codec;
 mod files;
 mod model;
@@ -12,7 +14,7 @@ pub use storage::*;
 pub enum Error {
     Io(io::Error),
     Invalid(&'static str),
-    Version(u32),
+    Version(i64),
     Missing,
     Conflict,
     Published(io::Error),

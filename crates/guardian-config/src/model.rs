@@ -5,7 +5,8 @@ use guardian::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
+pub const HISTORY_VERSION: u32 = 1;
 // Core maps the first number to 'A' and skips the surrogate range.
 pub(crate) const LAST_ID: u32 = char::MAX as u32 - 64 - 0x800;
 pub const MAX_BYTES: usize = 1024 * 1024;
@@ -16,9 +17,11 @@ pub struct Config {
     pub version: u32,
     pub revision: u64,
     pub next_id: u32,
+    pub next_app_id: u32,
     pub settings: Settings,
     pub servers: Vec<ServerRef>,
     pub routes: Vec<Route>,
+    pub applications: Vec<crate::Application>,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -67,6 +70,8 @@ impl Default for Config {
             version: VERSION,
             revision: 1,
             next_id: 1,
+            next_app_id: 1,
+            applications: vec![],
             settings: Settings {
                 enable_new_routes: true,
                 default_route: None,
@@ -79,6 +84,7 @@ impl Default for Config {
 
 #[derive(Clone, Debug)]
 pub enum Change<'a> {
+    Application(crate::AppChange<'a>),
     Add(&'a str),
     Rename(&'a str, &'a str),
     Enable(&'a str, bool),
@@ -105,6 +111,7 @@ impl Config {
         self.validate()?;
         let mut next = self.clone();
         match change {
+            Change::Application(edit) => next.edit_application(edit)?,
             Change::Add(name) => {
                 let id = next.next_id;
                 next.next_id = id.checked_add(1).ok_or(Error::Invalid("Исчерпаны ID"))?;
@@ -120,6 +127,13 @@ impl Config {
                 let route = self.route(name)?;
                 if self.settings.default_route == Some(route.id) {
                     return Err(Error::Invalid("Маршрут используется как основной"));
+                }
+                if self
+                    .applications
+                    .iter()
+                    .any(|a| a.rule.route_id == route.id)
+                {
+                    return Err(Error::Invalid("Маршрут используется правилом приложения"));
                 }
                 if route.enabled {
                     return Err(Error::Invalid(

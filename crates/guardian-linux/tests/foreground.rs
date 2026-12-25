@@ -204,3 +204,31 @@ fn local_mode_requires_opt_in_and_handles_output_failure() {
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.contains("Сетевая защита не активирована") && text.contains("Берлин"));
 }
+
+#[test]
+fn foreground_reports_app_only_reload_without_changing_the_engine() {
+    let h = Home::new();
+    let mut s = h.run();
+    let first = s.event("Running");
+    h.edit(&[
+        "app",
+        "add",
+        "IDE",
+        "--route",
+        "Берлин",
+        "--path",
+        "/opt/test/ide",
+    ]);
+    s.send("reload");
+    let report = s.event("Reload");
+    assert_eq!(report["changed_applications"], serde_json::json!([1]));
+    assert_eq!(report["routes_changed"], false);
+    assert_eq!(report["recovery_changed"], false);
+    let status = s.event("Status");
+    let route = &status["routes"][0];
+    assert_eq!(route["pid"], first["pid"]);
+    assert_eq!(route["generation"], first["generation"]);
+    assert_eq!(route["groups"], 0);
+    s.send("quit");
+    s.finish();
+}

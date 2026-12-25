@@ -1,7 +1,7 @@
 //! One dispatcher turn applies a validated plan. A disappearing route first
 //! cancels its retry and releases its Child. Never discard a live slot.
 use super::*;
-use guardian_config::{History, VERSION};
+use guardian_config::{History, HISTORY_VERSION};
 
 pub(crate) struct Plan {
     pub revision: u64,
@@ -11,7 +11,7 @@ pub(crate) struct Plan {
 impl Plan {
     pub(super) fn history(&self, slots: &BTreeMap<RouteId, Slot>) -> History {
         History {
-            version: VERSION,
+            version: HISTORY_VERSION,
             config_revision: self.revision,
             routes: self
                 .routes

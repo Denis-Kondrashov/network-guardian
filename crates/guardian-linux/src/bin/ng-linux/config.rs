@@ -9,6 +9,7 @@ ng-linux route add NAME | list [--json] | show NAME [--json]
 ng-linux route rename NAME NEW | enable NAME | disable NAME | remove NAME
 ng-linux route set NAME --auto-restart true|false
 ng-linux route set NAME --initial-delay|--max-delay|--stable-secs SECONDS
+ng-linux app --help  (правила для дерева приложения)
 ng-linux state show [--json]
 Перед удалением отключите маршрут. Изменения профиля не запускают Engine.";
 

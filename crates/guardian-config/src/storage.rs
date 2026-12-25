@@ -16,7 +16,16 @@ struct Backup {
     version: u32,
     next_id: u32,
     revision: u64,
+    next_app_id: u32,
     previous: Config,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyBackup {
+    version: u32,
+    next_id: u32,
+    revision: u64,
+    previous: codec::LegacyConfig,
 }
 const BACKUP_LIMIT: usize = MAX_BYTES * 2;
 
@@ -63,7 +72,7 @@ impl Store {
         if !files::exists(&self.state_path())? {
             files::directory(&self.state_dir)?;
             let history = History {
-                version: VERSION,
+                version: crate::HISTORY_VERSION,
                 config_revision: config.revision,
                 routes: vec![],
             };
@@ -89,20 +98,28 @@ impl Store {
         if revision.is_some_and(|r| r != old.revision) {
             return Err(Error::Conflict);
         }
-        let new = old.changed(change)?;
+        let mut new = old.changed(change.clone())?;
         if new == old {
             return Ok(old);
         }
-        let bytes = new.to_toml()?;
         if let Some(backup) = self.backup()? {
             // A failed replacement can leave the backup one revision ahead.
-            if old.revision < backup.revision && old != backup.previous {
-                return Err(Error::Conflict);
-            }
-            if old.revision >= backup.revision && old.next_id < backup.next_id {
+            if old.revision < backup.revision {
+                if old != backup.previous {
+                    return Err(Error::Conflict);
+                }
+                // An interrupted publication and a returned old primary are
+                // indistinguishable. Never reuse either reserved ID or revision.
+                let mut reserved = old.clone();
+                reserved.next_id = backup.next_id;
+                reserved.next_app_id = backup.next_app_id;
+                reserved.revision = backup.revision;
+                new = reserved.changed(change)?;
+            } else if old.next_id < backup.next_id || old.next_app_id < backup.next_app_id {
                 return Err(Error::Invalid("Счётчик ID уменьшен"));
             }
         }
+        let bytes = new.to_toml()?;
         self.rotate(old, &new)?;
         files::replace(&self.config_path(), bytes.as_bytes())?;
         Ok(new)
@@ -112,9 +129,28 @@ impl Store {
         let Some(bytes) = files::read(&self.backup_path(), BACKUP_LIMIT)? else {
             return Ok(None);
         };
-        let b: Backup = codec::decode(&bytes)?;
+        let b: Backup = match codec::version(&bytes)? {
+            1 => {
+                let old: LegacyBackup = codec::decode(&bytes)?;
+                debug_assert_eq!(old.version, 1);
+                Backup {
+                    version: VERSION,
+                    next_id: old.next_id,
+                    next_app_id: 1,
+                    revision: old.revision,
+                    previous: old.previous.migrate()?,
+                }
+            }
+            VERSION => codec::decode(&bytes)?,
+            v => return Err(Error::Version(v.into())),
+        };
         b.previous.validate()?;
-        if b.next_id < b.previous.next_id || b.revision <= b.previous.revision {
+        if b.next_id < b.previous.next_id
+            || b.next_id > crate::model::LAST_ID + 1
+            || b.next_app_id < b.previous.next_app_id
+            || b.revision <= b.previous.revision
+            || b.revision > i64::MAX as u64
+        {
             return Err(Error::Invalid("Повреждена резервная копия"));
         }
         Ok(Some(b))
@@ -124,6 +160,7 @@ impl Store {
         let backup = Backup {
             version: VERSION,
             next_id: new.next_id,
+            next_app_id: new.next_app_id,
             revision: new.revision,
             previous,
         };
@@ -139,6 +176,7 @@ impl Store {
             .ok_or(Error::Invalid("Нет резервной копии"))?;
         let mut next = backup.previous;
         next.next_id = backup.next_id;
+        next.next_app_id = backup.next_app_id;
         next.revision = backup.revision;
         let mut damaged = None;
         let mut previous = next.clone();
@@ -146,6 +184,7 @@ impl Store {
             match Config::from_toml(&bytes) {
                 Ok(current) => {
                     next.next_id = next.next_id.max(current.next_id);
+                    next.next_app_id = next.next_app_id.max(current.next_app_id);
                     next.revision = next.revision.max(current.revision);
                     previous = current;
                 }
@@ -164,6 +203,10 @@ impl Store {
         let Some(bytes) = files::read(&self.state_path(), MAX_BYTES)? else {
             return Ok(None);
         };
+        let version = codec::version(&bytes)?;
+        if version != crate::HISTORY_VERSION {
+            return Err(Error::Version(version.into()));
+        }
         let h: History = codec::decode(&bytes)?;
         h.validate()?;
         Ok(Some(h))

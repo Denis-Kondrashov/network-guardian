@@ -23,6 +23,43 @@ pub struct SessionSummary {
     pub history_error: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReloadReport {
+    pub changed: bool,
+    pub routes_changed: bool,
+    pub recovery_changed: bool,
+    pub changed_applications: Vec<guardian_config::ApplicationId>,
+}
+
+impl ReloadReport {
+    fn between(old: &Config, next: &Config) -> Self {
+        let previous: BTreeMap<_, _> = old.routes.iter().map(|r| (r.id, r)).collect();
+        let mut routes_changed = old.routes.len() != next.routes.len();
+        let mut recovery_changed = false;
+        for route in &next.routes {
+            if let Some(before) = previous.get(&route.id) {
+                routes_changed |= before.name != route.name
+                    || before.enabled != route.enabled
+                    || before.server_id != route.server_id;
+                recovery_changed |= before.recovery != route.recovery;
+            } else {
+                routes_changed = true;
+            }
+        }
+        let changed_applications = old
+            .rule_diff(next)
+            .iter()
+            .filter_map(|d| d.before.or(d.after).map(|a| a.id))
+            .collect();
+        Self {
+            changed: old != next,
+            routes_changed,
+            recovery_changed,
+            changed_applications,
+        }
+    }
+}
+
 pub struct ConfiguredSupervisor {
     supervisor: EngineSupervisor,
     writer: HistoryWriter,
@@ -99,15 +136,24 @@ impl ConfiguredSupervisor {
 
     /// Acknowledges the plan and its transitions, never process readiness.
     pub fn reload(&mut self) -> io::Result<bool> {
+        Ok(self.reload_report()?.changed)
+    }
+
+    pub fn reload_report(&mut self) -> io::Result<ReloadReport> {
         let candidate = self.store.load().map_err(io::Error::other)?;
         if candidate == self.config {
-            return Ok(false);
+            return Ok(ReloadReport::default());
         }
-        if candidate.revision <= self.config.revision || candidate.next_id < self.config.next_id {
+        if candidate.revision <= self.config.revision
+            || candidate.next_id < self.config.next_id
+            || candidate.next_app_id < self.config.next_app_id
+        {
             return Err(io::Error::other(
                 "Устаревшая или конфликтующая ревизия профиля",
             ));
         }
+        let report = ReloadReport::between(&self.config, &candidate);
+        // Publish the revision for history even when all engine policies match.
         let plan = prepare(&candidate)?;
         self.supervisor.apply(plan.clone()).map_err(|e| {
             io::Error::other(format!(
@@ -116,7 +162,7 @@ impl ConfiguredSupervisor {
         })?;
         self.plan = plan;
         self.config = candidate;
-        Ok(true)
+        Ok(report)
     }
 
     fn route(&self, id: u32) -> io::Result<&Route> {

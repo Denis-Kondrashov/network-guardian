@@ -236,3 +236,64 @@ fn lost_events_do_not_change_history_or_snapshot() {
         status.stats.starts
     );
 }
+
+#[test]
+fn application_changes_keep_engines_and_manual_stop_and_report_diffs() {
+    use guardian_config::{AppChange, ApplicationId, Selector};
+    let f = Fixture::new(&["Germany", "USA", "France"]);
+    let mut app = f.app();
+    let live = [1, 2].map(|id| phase(&app, id, EnginePhase::Running));
+    phase(&app, 3, EnginePhase::Running);
+    app.stop(3).unwrap();
+    phase(&app, 3, EnginePhase::Stopped);
+    for edit in [
+        AppChange::Add {
+            name: "Git",
+            route: "Germany",
+            selector: Selector::Linux {
+                path: "/missing/git".into(),
+            },
+        },
+        AppChange::Rename("Git", "Git2"),
+        AppChange::SetRoute("Git2", "USA"),
+        AppChange::Enable("Git2", false),
+        AppChange::Enable("Git2", true),
+        AppChange::Remove("Git2"),
+    ] {
+        let new = f.1.change(Application(edit)).unwrap();
+        let report = app.reload_report().unwrap();
+        assert!(report.changed && !report.routes_changed && !report.recovery_changed);
+        assert_eq!(report.changed_applications, [ApplicationId(1)]);
+        assert_eq!(app.revision(), new.revision);
+        for (id, was) in [1, 2].into_iter().zip(live) {
+            let now = app.status(id).unwrap().engine.status;
+            assert_eq!(
+                (now.instance, now.pid, now.stats.starts, now.groups),
+                (was.instance, was.pid, 1, 0)
+            );
+        }
+        let stopped = app.status(3).unwrap().engine.status;
+        assert_eq!(stopped.phase, EnginePhase::Stopped);
+        assert!(!stopped.desired_running);
+        assert_eq!(stopped.stats.starts, 1);
+    }
+    let c =
+        f.1.change(Recovery("USA", RecoveryOption::Stable(81)))
+            .unwrap();
+    let report = app.reload_report().unwrap();
+    assert!(
+        report.recovery_changed && !report.routes_changed && report.changed_applications.is_empty()
+    );
+    let mut stale = c.clone();
+    stale.next_app_id = 1;
+    stale.revision += 1;
+    fs::write(f.1.config_path(), stale.to_toml().unwrap()).unwrap();
+    assert!(app.reload().is_err());
+    fs::write(f.1.config_path(), c.to_toml().unwrap()).unwrap();
+    f.1.change(Add("Netherlands")).unwrap();
+    let report = app.reload_report().unwrap();
+    assert!(
+        report.routes_changed && !report.recovery_changed && report.changed_applications.is_empty()
+    );
+    assert_eq!(app.status(1).unwrap().engine.status.pid, live[0].pid);
+}

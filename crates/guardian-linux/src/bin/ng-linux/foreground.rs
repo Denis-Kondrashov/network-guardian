@@ -161,17 +161,20 @@ impl<W: Write> Output<'_, W> {
             ["quit"] => return Ok(false),
             ["help"] => return self.message("Help", HELP).map(|_| true),
             ["status"] => return self.status(app, None).map(|_| true),
-            ["reload"] => match app.reload() {
-                Ok(changed) => {
+            ["reload"] => match app.reload_report() {
+                Ok(report) => {
                     if self.json {
                         self.send(
                             "Reload",
-                            json!({"revision":app.revision(),"changed":changed}),
+                            json!({"revision":app.revision(),"changed":report.changed,
+                                "routes_changed":report.routes_changed,
+                                "recovery_changed":report.recovery_changed,
+                                "changed_applications":report.changed_applications}),
                         )?;
                     } else {
                         self.message(
                             "Reload",
-                            if changed {
+                            if report.changed {
                                 "Настройки приняты. Проверьте состояние процессов."
                             } else {
                                 "Без изменений"
