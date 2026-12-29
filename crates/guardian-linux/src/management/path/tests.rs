@@ -2,28 +2,31 @@ use super::*;
 use crate::management::tests::fixture;
 use guardian::scenario::IDE;
 
-fn setup() -> (Entry, GuardReports, PathToken) {
+fn confirm_policy(reports: &GuardReports, r: &Report) {
+    let work = r.work;
+    let mut inv = reports.inventory().unwrap();
+    inv.register(r.id, ResourceKind::GuardPolicy, work.into())
+        .unwrap();
+    inv.begin(r.id, work, 0).unwrap();
+    let obs = Observation {
+        work,
+        id: r.id,
+        kind: ResourceKind::GuardPolicy,
+        owner: Some(work.into()),
+        source: Source::Readback,
+        complete: true,
+        presence: Presence::Present,
+        guard: r.status,
+    };
+    assert_eq!(inv.apply(&obs, 0).outcome, Outcome::Matches);
+}
+
+pub(super) fn setup() -> (Entry, GuardReports, PathToken) {
     let (_, entry) = fixture();
     let r = verified(&entry).unwrap();
     let reports = GuardReports::default();
     let work = r.work;
-    {
-        let mut inv = reports.inventory().unwrap();
-        inv.register(r.id, ResourceKind::GuardPolicy, work.into())
-            .unwrap();
-        inv.begin(r.id, work, 0).unwrap();
-        let obs = Observation {
-            work,
-            id: r.id,
-            kind: ResourceKind::GuardPolicy,
-            owner: Some(work.into()),
-            source: Source::Readback,
-            complete: true,
-            presence: Presence::Present,
-            guard: r.status,
-        };
-        assert_eq!(inv.apply(&obs, 0).outcome, Outcome::Matches);
-    }
+    confirm_policy(&reports, r);
     let flow = begin_flow(&reports, r, None, 0).unwrap();
     let engine = EngineOwner {
         instance: fixture().1.snapshot.instance,
@@ -193,4 +196,42 @@ fn changed_profile_requires_observation_then_separate_permission() {
         Err(PathError::WrongPhase)
     );
     assert!(path.accepts(Some(t), Action::Permit).is_ok());
+}
+
+#[test]
+fn exhausted_flow_budget_preserves_the_policy_and_all_abandoned_channels() {
+    use crate::guard_backend::DEFAULT_LIMIT;
+    let (entry, reports, mut token) = setup();
+    let mut r = verified(&entry).unwrap().clone();
+    let mut path = entry.path;
+    for count in 1..=DEFAULT_LIMIT {
+        path.current = Some(token);
+        path.close(&reports, None);
+        assert_eq!(path.snapshot.outstanding, count);
+        r.work.sequence += 1;
+        r.status.as_mut().unwrap().work = Some(r.work);
+        confirm_policy(&reports, &r);
+        let next = begin_flow(&reports, &r, None, 0);
+        if count < DEFAULT_LIMIT {
+            let flow = next.unwrap();
+            assert!(flow.get() > token.flow.get());
+            token.flow = flow;
+            token.work = r.work;
+        } else {
+            assert_eq!(next, Err(PathError::Registry(RegistryError::Exhausted)));
+        }
+    }
+    let inv = reports.inventory().unwrap();
+    assert_eq!(
+        inv.for_group(Group::Tree(token.launch.root)).count(),
+        DEFAULT_LIMIT + 1
+    );
+    assert!(inv.get(r.id).unwrap().policy_confirmed());
+    assert!(!inv.get(r.id).unwrap().debt);
+    assert_eq!(
+        inv.for_route(r.work.instance.route)
+            .filter(|r| r.kind == ResourceKind::Flow && r.debt)
+            .count(),
+        DEFAULT_LIMIT
+    );
 }

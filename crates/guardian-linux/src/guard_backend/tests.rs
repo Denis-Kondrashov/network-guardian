@@ -328,3 +328,50 @@ fn revoke_invalidates_completed_inspection_without_waiting_for_new_admission() {
     s.request_guard(A, FIRST, Operation::Revoke).unwrap();
     assert_eq!(s.inspection_time(inspection.work), Err(Error::StaleEvent));
 }
+
+#[test]
+fn exhausted_route_still_accepts_cleanup_and_preserves_every_debt() {
+    use guardian::domain::{App, Origin};
+    let mut c = core();
+    let mut a = LinuxGuard::with_driver(A, Box::new(Readings(vec![])));
+    let b = LinuxGuard::with_driver(B, Box::new(Readings(vec![])));
+    let reports = a.reports();
+    assert_eq!(DEFAULT_LIMIT, 256);
+    for i in 0..DEFAULT_LIMIT {
+        let root = pid(1000 + i as u32);
+        c.register(root, App::Chrome, Origin::Controlled).unwrap();
+        let binding = Binding {
+            group: Group::Tree(root),
+            generation: 1,
+        };
+        assert!(reports.admit_tree(A));
+        c.request_guard(A, binding, Operation::Guard).unwrap();
+        let work = c.state(A).unwrap().work.unwrap();
+        let id = a.reserve(work, 0).unwrap();
+        reports.inventory().unwrap().mark_lost(id, work).unwrap();
+        assert_eq!(c.complete(work, Err(Error::Timeout)), Err(Error::Timeout));
+    }
+    assert!(!reports.admit_tree(A));
+    assert!(b.reports().admit_tree(B));
+    c.request_guard(A, FIRST, Operation::Guard).unwrap();
+    let extra = c.state(A).unwrap().work.unwrap();
+    assert_eq!(
+        a.reserve(extra, 0),
+        Err(Failure::Registry(RegistryError::Exhausted))
+    );
+    assert_eq!(
+        c.complete(extra, Err(Error::Exhausted)),
+        Err(Error::Exhausted)
+    );
+    let first = Binding {
+        group: Group::Tree(pid(1000)),
+        generation: 1,
+    };
+    c.request_guard(A, first, Operation::Revoke).unwrap();
+    let cleanup = c.state(A).unwrap().work.unwrap();
+    let id = a.reserve(cleanup, 0).unwrap();
+    assert_eq!(id.get(), 1);
+    let inv = reports.inventory().unwrap();
+    assert_eq!(inv.for_route(A).count(), DEFAULT_LIMIT);
+    assert!(inv.for_route(A).all(|r| r.debt && !r.cleanup_confirmed()));
+}

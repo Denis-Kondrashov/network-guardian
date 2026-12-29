@@ -172,4 +172,36 @@ mod tests {
             ack[i] ^= 1;
         }
     }
+
+    #[test]
+    fn partial_reply_times_out_while_the_peer_keeps_the_connection_open() {
+        use std::net::TcpListener;
+        let (_, _, token) = super::super::tests::setup();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        stream.set_write_timeout(Some(LIMIT)).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(LIMIT)).unwrap();
+        let channel = Channel {
+            stream,
+            peer: (1, 1),
+            fd: 1,
+            inode: 1,
+        };
+        std::thread::scope(|scope| {
+            let stalled = scope.spawn(move || {
+                let mut channel = channel;
+                let result = channel.exchange(token, None);
+                (result, channel)
+            });
+            let mut request = [0; 29];
+            peer.read_exact(&mut request).unwrap();
+            assert_eq!(request[0], b'P');
+            peer.write_all(b"K").unwrap();
+            let (result, channel) = stalled.join().unwrap();
+            assert_eq!(result, Err(PathError::Timeout));
+            assert!(channel.close());
+            assert_eq!(peer.read(&mut request).unwrap(), 0);
+        });
+    }
 }
