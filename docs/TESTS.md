@@ -1,5 +1,51 @@
 # Проверки Network Guardian
 
+<a id="review-22"></a>
+## Приёмка 2.2 · 29 декабря 2026
+
+**322/322 Rust** в debug, release и однопоточном debug. Вложенная роль two_controller не считается отдельным тестом. Сверены имена по файлам и число совпадений с `d5938f2`. Все 316 прежних проверок сохранены. **182/182 Python**. [Аудит](AUDIT-STAGE-2.2.md) содержит результаты замеров, stress, concurrency и проверки чистой копии.
+
+Шесть новых регрессий проверяют следующие границы.
+
+- [Store](../crates/guardian-config/src/storage.rs) сохраняет обе версии при StorageFull до замены основного файла и обратную копию при ошибке после rename. Проверены повтор и возврат.
+- [EngineSupervisor](../crates/guardian-linux/tests/supervisor.rs) при заблокированной фабрике дважды сообщает об ошибке остановки.
+- [Guard](../crates/guardian-linux/src/guard_backend/tests.rs) после 256 допусков сохраняет все долги и разрешает адресный Revoke. При исчерпании 256 записей [Flow](../crates/guardian-linux/src/management/path/tests.rs) новая операция отклоняется, долги и подтверждённая GuardPolicy сохраняются.
+- [TCP](../crates/guardian-linux/src/management/path/wire.rs) с неполной квитанцией и открытым соединением получает тайм-аут на loopback.
+
+Стандартный цикл из корня с доступом к локальным сокетам и проверенным qemu-img. Для Python использовать временные каталоги тестов. В stress уже входит concurrency на 20 раундов.
+
+```bash
+set -eu
+profile=$(mktemp -d)
+export XDG_CONFIG_HOME="$profile/config" XDG_STATE_HOME="$profile/state"
+export XDG_DATA_HOME="$profile/data" XDG_CACHE_HOME="$profile/cache"
+export CARGO_NET_OFFLINE=true RUSTUP_TOOLCHAIN=stable
+bash scripts/check.sh
+cargo test --workspace --all-features --locked --offline --release
+cargo test --workspace --all-features --locked --offline -- --test-threads=1
+bash scripts/stress.sh
+env -u NG_LAB_DIR python3 -B -m unittest discover -s scripts/lab -v
+shellcheck scripts/*.sh scripts/lab/lab
+git diff --check
+```
+
+Для чтения сохранённых результатов сначала сверить [местное окружение](LAB.md#local-env) и NG_LAB_DIR. Команды не запускают гостя. Сравнение проверяет также отсутствие расхождений с сохранёнными сводками.
+
+```bash
+PYTHONPATH=scripts/lab python3 -B - <<'PY'
+import apps_trial, capture, path_trial, storage, tree_trial
+for run, evaluate in [
+    ("faaaa621fd6847448aea8357cd7fe3fd", apps_trial.evaluate),
+    ("f552a9bd8373400abe13b3929c34467d", path_trial.evaluate),
+]:
+    folder = storage.location() / "logs" / run
+    actual = tree_trial.analyze(folder, capture.verified(folder), evaluate)
+    expected = storage.unique_json((folder / "summary.json").read_text())
+    storage.require(actual == expected, "summary mismatch")
+    print(run, "MATCH")
+PY
+```
+
 <a id="guarded-local-path"></a>
 ## 2.2C · управляемый локальный путь · 25 декабря 2026
 
