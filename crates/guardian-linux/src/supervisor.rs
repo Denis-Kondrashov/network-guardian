@@ -248,7 +248,7 @@ pub struct EngineSupervisor {
     events: Events,
     closing: Arc<AtomicBool>,
     worker: Option<JoinHandle<Result<Snapshots, Error>>>,
-    final_state: Option<Snapshots>,
+    final_state: Option<Result<Snapshots, Error>>,
 }
 
 impl EngineSupervisor {
@@ -354,8 +354,8 @@ impl EngineSupervisor {
     /// A coherent view of all slots in one dispatcher turn, also available
     /// after successful shutdown, once all reader threads have been joined.
     pub(crate) fn snapshots(&self) -> Result<Snapshots, Error> {
-        if let Some(rows) = &self.final_state {
-            return Ok(rows.clone());
+        if let Some(result) = &self.final_state {
+            return result.clone();
         }
         let (tx, rx) = mpsc::sync_channel(1);
         self.tx
@@ -373,9 +373,15 @@ impl EngineSupervisor {
         self.closing.store(true, Ordering::Release);
         let _ = self.tx.try_send(Message::Shutdown);
         if let Some(worker) = self.worker.take() {
-            self.final_state = Some(worker.join().map_err(|_| Error::Executor)??);
+            // Joining consumes the only dispatcher handle. A timeout or
+            // panic must remain visible on every subsequent shutdown.
+            self.final_state = Some(worker.join().unwrap_or(Err(Error::Executor)));
         }
-        Ok(())
+        match &self.final_state {
+            Some(Ok(_)) => Ok(()),
+            Some(Err(e)) => Err(*e),
+            None => Err(Error::Executor),
+        }
     }
 }
 impl Drop for EngineSupervisor {

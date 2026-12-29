@@ -325,3 +325,27 @@ fn assignments_are_unique_and_not_limited_to_three_routes() {
     s.command(RouteId('D'), Start).unwrap();
     wait(&s, RouteId('D'), Event::Running);
 }
+
+#[test]
+fn repeated_shutdown_cannot_turn_an_unfinished_launch_into_success() {
+    let (entered, notice) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let gate = Mutex::new(wait);
+    let mut s = setup(move |_| {
+        entered.send(()).unwrap();
+        gate.lock().unwrap().recv_timeout(LIMIT * 2).unwrap();
+        helper(false)
+    });
+    s.command(A, Start).unwrap();
+    notice.recv_timeout(LIMIT).unwrap();
+    let first = s.shutdown();
+    let repeated = s.shutdown();
+    release.send(()).unwrap();
+    // Cancellation is checked after the factory returns, before spawning.
+    assert_eq!(
+        notice.recv_timeout(LIMIT),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
+    assert_eq!(first, Err(Error::Timeout));
+    assert_eq!(repeated, first);
+}
