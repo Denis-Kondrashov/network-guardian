@@ -116,12 +116,35 @@ fn sync(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub fn preserve(dir: &Path, data: &[u8]) -> Result<PathBuf> {
-    let (path, mut file) = unique(dir, "damaged")?;
-    file.write_all(data)?;
-    file.sync_all()?;
-    sync(dir)?;
+pub fn preserve(dir: &Path, kind: &str, data: &[u8]) -> Result<PathBuf> {
+    let (path, mut file) = unique(dir, kind)?;
+    let save = || -> io::Result<()> {
+        file.write_all(data)?;
+        file.sync_all()?;
+        drop(file);
+        verify(&path, data)?;
+        sync(dir)
+    };
+    if let Err(e) = save() {
+        let _ = fs::remove_file(&path);
+        return Err(e.into());
+    }
     Ok(path)
+}
+
+// The caller holds store.lock. Roll back by rename even when a new
+// temporary file could no longer be written (e.g. disk full).
+pub fn undo_rotation(saved: &Path, backup: &Path) -> Result<()> {
+    fs::rename(saved, backup).map_err(|e| {
+        Error::Published(io::Error::new(
+            e.kind(),
+            format!(
+                "Не удалось вернуть backup.toml. Копия в {} ({e})",
+                saved.display()
+            ),
+        ))
+    })?;
+    sync(backup.parent().ok_or(Error::Invalid("Не указан каталог"))?).map_err(Error::Published)
 }
 
 pub fn replace(path: &Path, data: &[u8]) -> Result<()> {

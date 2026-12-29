@@ -102,7 +102,7 @@ impl Store {
         if new == old {
             return Ok(old);
         }
-        if let Some(backup) = self.backup()? {
+        if let Some((backup, _)) = self.backup()? {
             // A failed replacement can leave the backup one revision ahead.
             if old.revision < backup.revision {
                 if old != backup.previous {
@@ -125,7 +125,7 @@ impl Store {
         Ok(new)
     }
 
-    fn backup(&self) -> Result<Option<Backup>> {
+    fn backup(&self) -> Result<Option<(Backup, Vec<u8>)>> {
         let Some(bytes) = files::read(&self.backup_path(), BACKUP_LIMIT)? else {
             return Ok(None);
         };
@@ -153,7 +153,7 @@ impl Store {
         {
             return Err(Error::Invalid("Повреждена резервная копия"));
         }
-        Ok(Some(b))
+        Ok(Some((b, bytes)))
     }
 
     fn rotate(&self, previous: Config, new: &Config) -> Result<()> {
@@ -170,8 +170,15 @@ impl Store {
     /// Explicit rollback. Keep a byte-for-byte copy of damaged input and
     /// refuse to downgrade a recognizable unsupported schema.
     pub fn restore(&self) -> Result<(Config, Option<PathBuf>)> {
+        self.restore_with(files::replace)
+    }
+
+    fn restore_with(
+        &self,
+        publish: impl FnOnce(&std::path::Path, &[u8]) -> Result<()>,
+    ) -> Result<(Config, Option<PathBuf>)> {
         let _lock = files::lock(&self.config_dir)?;
-        let backup = self
+        let (backup, original) = self
             .backup()?
             .ok_or(Error::Invalid("Нет резервной копии"))?;
         let mut next = backup.previous;
@@ -189,13 +196,32 @@ impl Store {
                     previous = current;
                 }
                 Err(e @ Error::Version(_)) => return Err(e),
-                Err(_) => damaged = Some(files::preserve(&self.config_dir, &bytes)?),
+                Err(_) => damaged = Some(files::preserve(&self.config_dir, "damaged", &bytes)?),
             }
         }
         next.bump()?;
         let text = next.to_toml()?;
-        self.rotate(previous, &next)?;
-        files::replace(&self.config_path(), text.as_bytes())?;
+        // During restore the backup is the only copy of the requested
+        // settings. Keep it until the primary rename has actually happened.
+        let saved = files::preserve(&self.config_dir, "rollback", &original)?;
+        if let Err(e) = self.rotate(previous, &next) {
+            if matches!(e, Error::Published(_)) {
+                files::undo_rotation(&saved, &self.backup_path())?;
+            } else {
+                std::fs::remove_file(saved)?;
+            }
+            return Err(e);
+        }
+        let published = publish(&self.config_path(), text.as_bytes());
+        match &published {
+            // After the primary rename the rotated backup is the only
+            // remaining copy of the settings we just replaced.
+            Ok(()) | Err(Error::Published(_)) => {
+                std::fs::remove_file(saved).map_err(Error::Published)?;
+            }
+            Err(_) => files::undo_rotation(&saved, &self.backup_path())?,
+        }
+        published?;
         Ok((next, damaged))
     }
 
@@ -226,5 +252,59 @@ impl Store {
         }
         files::directory(&self.state_dir)?;
         files::replace(&self.state_path(), &codec::encode(history, MAX_BYTES)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, io};
+
+    #[test]
+    fn interrupted_restore_keeps_both_versions_and_can_be_retried() {
+        let dir = std::env::temp_dir().join(format!("ng-restore-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let store = Store::new(dir.join("config"), dir.join("state"));
+        store.init().unwrap();
+        let first = store.change(Change::Add("one")).unwrap();
+        let latest = store.change(Change::Add("two")).unwrap();
+        let before = fs::read(store.backup_path()).unwrap();
+        let result =
+            store.restore_with(|_, _| Err(io::Error::from(io::ErrorKind::StorageFull).into()));
+        let primary = store.load().unwrap();
+        let unchanged = fs::read(store.backup_path()).unwrap() == before;
+        let restored = store.restore().unwrap().0;
+        let reverse = store.restore().unwrap().0;
+        fs::remove_dir_all(dir).unwrap();
+        assert!(matches!(result, Err(Error::Io(_))));
+        assert_eq!(primary, latest);
+        assert_eq!(restored.routes, first.routes);
+        assert_eq!(restored.next_id, latest.next_id);
+        assert_eq!(reverse.routes, latest.routes);
+        assert!(unchanged);
+    }
+
+    #[test]
+    fn reported_error_after_primary_rename_keeps_the_reverse_backup() {
+        let dir = std::env::temp_dir().join(format!("ng-published-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let store = Store::new(dir.join("config"), dir.join("state"));
+        store.init().unwrap();
+        let latest = store.change(Change::Add("one")).unwrap();
+        let result = store.restore_with(|path, data| {
+            files::replace(path, data)?;
+            Err(Error::Published(io::ErrorKind::Interrupted.into()))
+        });
+        assert!(matches!(result, Err(Error::Published(_))));
+        let current = store.load().unwrap();
+        assert!(current.routes.is_empty());
+        assert!(current.revision > latest.revision);
+        assert_eq!(store.restore().unwrap().0.routes, latest.routes);
+        assert!(fs::read_dir(dir.join("config")).unwrap().all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".rollback-")));
+        fs::remove_dir_all(dir).unwrap();
     }
 }
